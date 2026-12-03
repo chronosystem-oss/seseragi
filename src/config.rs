@@ -168,6 +168,14 @@ mod tests {
     }
 
     #[test]
+    fn example_config_parses() {
+        let text = include_str!("../examples/config.example.toml");
+        let c: Config = toml::from_str(text).unwrap();
+        let p = c.plan(c.media_dir.as_deref().unwrap()).unwrap();
+        assert_eq!(p[0].renditions.len(), 5);
+    }
+
+    #[test]
     fn rejects_bad_config() {
         assert!(plan("[[video]]\nid = \"../x\"\nrenditions = [\"a.mp4\"]").is_err());
         assert!(plan("[[video]]\nid = \"x\"\nrenditions = []").is_err());

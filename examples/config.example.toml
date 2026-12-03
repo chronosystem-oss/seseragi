@@ -1,0 +1,22 @@
+# seseragi configuration example.
+
+# Address to listen on. Put a reverse proxy (TLS, caching) in front for public use.
+listen = "127.0.0.1:8080"
+
+# Base directory for relative rendition paths. Default: the directory of this file.
+media_dir = "/srv/videos"
+
+[[video]]
+# Appears in URLs: /v/hero/master.m3u8. Letters, digits, '-', '_' and '.'.
+id = "hero"
+# One MP4 per rendition. The URL name is the file stem ("hero-720-h264").
+# All renditions of a video need keyframes at the same times and the same length.
+renditions = [
+  "hero-1080-av1.mp4",
+  "hero-1080-h264.mp4",
+  "hero-720-av1.mp4",
+  "hero-720-h264.mp4",
+  "hero-480-h264.mp4",
+]
+# Target segment length. Segments are cut at keyframes common to every rendition.
+segment_seconds = 4

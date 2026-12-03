@@ -1,0 +1,24 @@
+[package]
+name = "seseragi-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+seseragi = { path = ".." }
+
+# Not part of the main workspace: build with `cargo +nightly fuzz run load_mp4`.
+[workspace]
+
+[[bin]]
+name = "load_mp4"
+path = "fuzz_targets/load_mp4.rs"
+test = false
+doc = false
+bench = false

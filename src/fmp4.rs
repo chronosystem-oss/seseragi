@@ -43,7 +43,12 @@ pub fn init_segment(src: &Source) -> Result<Bytes, String> {
     }
     let mut mvhd = src.moov.mvhd.clone();
     mvhd.duration = 0;
-    mvhd.next_track_id = tracks.iter().map(|t| t.track_id).max().unwrap_or(0) + 1;
+    mvhd.next_track_id = tracks
+        .iter()
+        .map(|t| t.track_id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     let moov = Moov {
         mvhd,
         trak: tracks.iter().map(|t| fragment_trak(t)).collect(),

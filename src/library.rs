@@ -231,7 +231,8 @@ fn build_rendition(name: &str, src: &Source, starts: &[usize]) -> Result<Renditi
 }
 
 pub fn media_playlist(init: &Asset, segments: &[Asset], durations: &[f64]) -> Bytes {
-    let target = durations.iter().fold(0.0, |a: f64, &b| a.max(b)).ceil().max(1.0) as u64;
+    // RFC 8216 4.3.3.1: each EXTINF rounded to the nearest integer must not exceed it.
+    let target = durations.iter().fold(0.0, |a: f64, &b| a.max(b)).round().max(1.0) as u64;
     let segments = segments
         .iter()
         .zip(durations)
@@ -330,6 +331,24 @@ mod tests {
         assert!(master.contains("FRAME-RATE=30"));
         assert!(master.contains("CODECS=\"av01.0."));
         assert!(master.contains("aligned-180-hevc/media.m3u8"));
+    }
+
+    #[test]
+    fn target_duration_rounds_to_nearest() {
+        let init = Asset::new(Bytes::from_static(b"i"));
+        let segs = vec![Asset::new(Bytes::from_static(b"s")); 3];
+        let text = media_playlist(&init, &segs, &[4.003, 3.878, 4.4]);
+        assert!(
+            std::str::from_utf8(&text)
+                .unwrap()
+                .contains("#EXT-X-TARGETDURATION:4\n")
+        );
+        let text = media_playlist(&init, &segs, &[4.6, 3.0, 0.2]);
+        assert!(
+            std::str::from_utf8(&text)
+                .unwrap()
+                .contains("#EXT-X-TARGETDURATION:5\n")
+        );
     }
 
     #[test]

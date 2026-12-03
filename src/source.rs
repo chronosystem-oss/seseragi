@@ -184,6 +184,13 @@ pub fn parse(data: Bytes) -> Result<Source, LoadError> {
         }
         None => None,
     };
+    if video.track_id == 0
+        || audio
+            .as_ref()
+            .is_some_and(|(a, _)| a.track_id == 0 || a.track_id == video.track_id)
+    {
+        return err("invalid or duplicate track IDs");
+    }
 
     Ok(Source {
         data,

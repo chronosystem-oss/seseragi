@@ -90,13 +90,21 @@ pub fn plan(names: &[&str], videos: &[&Track], target: f64) -> Result<Cuts, Stri
         ));
     }
 
-    let cuts = keys.iter().map(|k| {
-        cut_times
+    let mut cuts = Vec::with_capacity(keys.len());
+    for (name, k) in names.iter().zip(&keys) {
+        let starts: Vec<usize> = cut_times
             .iter()
             .map(|&t| find(k, t).expect("common keyframe"))
-            .collect()
-    });
-    Ok(Cuts(cuts.collect()))
+            .collect();
+        // Presentation order of keyframes must match decode order (closed GOPs).
+        if starts.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(format!(
+                "'{name}': keyframes are not in decode order (corrupt composition offsets?)"
+            ));
+        }
+        cuts.push(starts);
+    }
+    Ok(Cuts(cuts))
 }
 
 #[cfg(test)]
@@ -131,6 +139,17 @@ mod tests {
         let c = plan(&["a", "b"], &[&a, &b], 4.0).unwrap();
         assert_eq!(c.0[0], vec![0, 120, 240]);
         assert_eq!(c.0[1], vec![0, 120, 240]);
+    }
+
+    #[test]
+    fn rejects_keyframes_out_of_decode_order() {
+        // Found by fuzzing: corrupt composition offsets put a later keyframe before an earlier one.
+        let mut a = synthetic(120, 30, 15360, 512);
+        // Keyframes at decode 1 s and 2 s swap their presentation times.
+        a.samples[30].cts = 15360;
+        a.samples[60].cts = -15360;
+        let e = plan(&["a"], &[&a], 1.0).unwrap_err();
+        assert!(e.contains("decode order"), "{e}");
     }
 
     #[test]
