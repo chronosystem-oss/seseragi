@@ -6,7 +6,7 @@ use mp4_atom::{
     TrunEntry, TrunSamples,
 };
 
-use crate::source::{NON_SYNC_FLAGS, SYNC_FLAGS, Sample, Source, Track};
+use crate::source::{NON_SYNC_FLAGS, ReadAt, SYNC_FLAGS, Sample, Source, Track};
 
 fn fragment_trak(t: &Track) -> Trak {
     let src = &t.trak;
@@ -78,13 +78,14 @@ pub fn init_segment(src: &Source) -> Result<Bytes, String> {
 
 /// The samples of one track that go into a segment.
 pub struct Run<'a> {
-    pub track: &'a Track,
+    pub track_id: u32,
     pub samples: &'a [Sample],
     pub video: bool,
 }
 
-/// One media segment: `moof` with one `traf` per run, then a single `mdat`.
-pub fn media_segment(file: &Bytes, sequence: u32, runs: &[Run<'_>]) -> Result<Bytes, String> {
+/// One media segment: `moof` with one `traf` per run, then a single `mdat`. Sample bytes come from
+/// `file`, which may have changed since the tables were read: every read is checked.
+pub fn media_segment(file: &dyn ReadAt, sequence: u32, runs: &[Run<'_>]) -> Result<Bytes, String> {
     let mut trafs = Vec::new();
     let mut payload_len = 0usize;
     for run in runs.iter().filter(|r| !r.samples.is_empty()) {
@@ -104,7 +105,7 @@ pub fn media_segment(file: &Bytes, sequence: u32, runs: &[Run<'_>]) -> Result<By
             .collect();
         trafs.push(Traf {
             tfhd: Tfhd {
-                track_id: run.track.track_id,
+                track_id: run.track_id,
                 default_base_is_moof: true,
                 ..Default::default()
             },
@@ -146,11 +147,42 @@ pub fn media_segment(file: &Bytes, sequence: u32, runs: &[Run<'_>]) -> Result<By
     out.extend_from_slice(&mdat_size.to_be_bytes());
     out.extend_from_slice(b"mdat");
     for run in runs {
-        for s in run.samples {
-            out.extend_from_slice(run.track.data(file, s));
-        }
+        append_samples(&mut out, file, run.samples)?;
+    }
+    if out.len() != probe.len() + mdat_header + payload_len {
+        return Err("sample sizes changed while reading".into());
     }
     Ok(Bytes::from(out))
+}
+
+/// Copies the samples in order. Interleaved files keep a run's samples close together, so one
+/// read covers them; a run scattered across the file is read sample by sample.
+fn append_samples(out: &mut Vec<u8>, file: &dyn ReadAt, samples: &[Sample]) -> Result<(), String> {
+    let Some(start) = samples.iter().map(|s| s.offset).min() else {
+        return Ok(());
+    };
+    let end = samples
+        .iter()
+        .map(|s| s.offset + u64::from(s.size))
+        .max()
+        .unwrap_or(start);
+    let payload: u64 = samples.iter().map(|s| u64::from(s.size)).sum();
+    let read = |off: u64, len: u64| {
+        file.read_at(off, len as usize)
+            .map_err(|e| format!("cannot read {len} bytes at {off}: {e}"))
+    };
+    if end - start <= payload.saturating_mul(2).saturating_add(64 << 10) {
+        let span = read(start, end - start)?;
+        for s in samples {
+            let at = (s.offset - start) as usize;
+            out.extend_from_slice(&span[at..at + s.size as usize]);
+        }
+    } else {
+        for s in samples {
+            out.extend_from_slice(&read(s.offset, u64::from(s.size))?);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -185,21 +217,22 @@ mod tests {
 
     #[test]
     fn segment_offsets_point_at_samples() {
-        let src = parse(fixture("audio-90-h264.mp4")).unwrap();
+        let file = fixture("audio-90-h264.mp4");
+        let src = parse(file.clone()).unwrap();
         let (audio, _) = src.audio.as_ref().unwrap();
         let v = &src.video.samples[..30];
         let a = &audio.samples[..20];
         let seg = media_segment(
-            &src.data,
+            &file,
             1,
             &[
                 Run {
-                    track: &src.video,
+                    track_id: src.video.track_id,
                     samples: v,
                     video: true,
                 },
                 Run {
-                    track: audio,
+                    track_id: audio.track_id,
                     samples: a,
                     video: false,
                 },
@@ -208,12 +241,12 @@ mod tests {
         .unwrap();
         assert_eq!(top_kinds(&seg), ["Moof", "Mdat"]);
         let moof = Moof::decode(&mut &seg[..]).unwrap();
-        let first_video = src.video.data(&src.data, &v[0]);
+        let first_video = file.read_at(v[0].offset, v[0].size as usize).unwrap();
         let off = moof.traf[0].trun[0].data_offset.unwrap() as usize;
-        assert_eq!(&seg[off..off + first_video.len()], first_video);
-        let first_audio = audio.data(&src.data, &a[0]);
+        assert_eq!(&seg[off..off + first_video.len()], &first_video[..]);
+        let first_audio = file.read_at(a[0].offset, a[0].size as usize).unwrap();
         let off = moof.traf[1].trun[0].data_offset.unwrap() as usize;
-        assert_eq!(&seg[off..off + first_audio.len()], first_audio);
+        assert_eq!(&seg[off..off + first_audio.len()], &first_audio[..]);
         let TrunSamples::Explicit(e) = &moof.traf[0].trun[0].samples else {
             panic!()
         };

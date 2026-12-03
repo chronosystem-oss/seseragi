@@ -38,3 +38,9 @@ h264 misaligned-90-h264.mp4 160x90 8 37
 
 # Different length: 6 s against 8 s.
 h264 short-90-h264.mp4 160x90 6 30
+
+# Audio that starts 0.5 s after the video: the audio edit list begins with an empty edit.
+# (Every AAC fixture also has the 1024-sample priming edit.)
+ff -f lavfi -i "$(src 160x90 8)" -itsoffset 0.5 -f lavfi -i "sine=frequency=440:duration=7.5" \
+  -c:v libx264 -preset veryfast -profile:v high -crf 34 -g 30 -keyint_min 30 -sc_threshold 0 \
+  -pix_fmt yuv420p -c:a aac -b:a 48k -movflags +faststart edit-90-h264.mp4

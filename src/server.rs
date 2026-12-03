@@ -1,16 +1,27 @@
 //! HTTP routes. URL parts are only compared with names already in memory; nothing reaches the
 //! filesystem from here.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use axum::Router;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
+use http_body::Body as _;
+use tokio::sync::OnceCell;
 
-use crate::library::{Asset, Library};
+use crate::cache::SegmentCache;
+use crate::library::{Library, Video};
+use crate::metrics::{Gauges, Kind, Metrics};
+use crate::range::{self, ByteRange};
+use crate::select::{self, Hints};
 
 const PLAYLIST: &str = "application/vnd.apple.mpegurl";
 const MP4: &str = "video/mp4";
@@ -18,17 +29,202 @@ const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 /// Playlists keep their URL when a video is replaced, so they are cached briefly.
 const SHORT: &str = "public, max-age=60";
 
-pub fn router(library: Arc<Library>) -> Router {
-    Router::new()
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Send `Accept-CH` with master playlists.
+    pub client_hints: bool,
+    /// Serve `/metrics`.
+    pub metrics: bool,
+    pub memory_limit: Option<u64>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            client_hints: true,
+            metrics: true,
+            memory_limit: None,
+        }
+    }
+}
+
+type Pending = Arc<OnceCell<Result<Bytes, String>>>;
+
+/// Shared by all requests. The library is swapped whole on reload; a request keeps the
+/// `Arc<Video>` it started with.
+pub struct AppState {
+    library: ArcSwap<Library>,
+    pub cache: SegmentCache,
+    pub metrics: Metrics,
+    pub options: Options,
+    building: Mutex<HashMap<String, Pending>>,
+}
+
+impl AppState {
+    pub fn new(library: Library, options: Options) -> Arc<Self> {
+        let state = Arc::new(Self {
+            library: ArcSwap::from_pointee(Library::default()),
+            cache: SegmentCache::default(),
+            metrics: Metrics::default(),
+            options,
+            building: Mutex::default(),
+        });
+        state.swap(library);
+        state
+    }
+
+    pub fn library(&self) -> Arc<Library> {
+        self.library.load_full()
+    }
+
+    /// Puts `library` in service. The cache gets what the limit leaves after resident data.
+    pub fn swap(&self, library: Library) {
+        let resident = library.resident_bytes() as u64;
+        let capacity = self
+            .options
+            .memory_limit
+            .map_or(0, |l| l.saturating_sub(resident));
+        if let Some(limit) = self.options.memory_limit
+            && resident > limit
+        {
+            tracing::warn!(resident, limit, "resident data alone exceeds memory_limit");
+        }
+        self.library.store(Arc::new(library));
+        self.cache
+            .set_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
+    }
+
+    pub fn gauges(&self) -> Gauges {
+        let lib = self.library();
+        let c = self.cache.stats();
+        Gauges {
+            videos: lib.videos.len(),
+            resident_bytes: lib.resident_bytes(),
+            cache_bytes: c.used,
+            cache_entries: c.entries,
+            cache_evictions: c.evictions,
+            memory_limit: self.options.memory_limit,
+        }
+    }
+
+    fn video(&self, id: &str) -> Option<Arc<Video>> {
+        self.library.load().videos.get(id).cloned()
+    }
+
+    /// Segment bytes: prebuilt, cached, or built now (once, however many requests wait for it).
+    async fn segment(&self, video: &Arc<Video>, r: usize, n: usize) -> Result<Bytes, String> {
+        let seg = &video.renditions[r].segments[n];
+        if let Some(d) = &seg.data {
+            return Ok(d.clone());
+        }
+        if let Some(d) = self.cache.get(&seg.hash) {
+            self.metrics.cache_hits.fetch_add(1, Relaxed);
+            return Ok(d);
+        }
+        let cell = {
+            let mut b = self.building.lock().unwrap_or_else(|e| e.into_inner());
+            b.entry(seg.hash.clone()).or_default().clone()
+        };
+        let v = video.clone();
+        let result = cell
+            .get_or_init(|| async move {
+                self.metrics.cache_misses.fetch_add(1, Relaxed);
+                let built = tokio::task::spawn_blocking(move || v.renditions[r].build_segment(n))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("segment builder failed: {e}")));
+                match &built {
+                    Ok(d) => self.cache.insert(&seg.hash, d.clone()),
+                    Err(e) => {
+                        self.metrics.segment_build_errors.fetch_add(1, Relaxed);
+                        tracing::error!(video = %video.id, "{e}");
+                    }
+                }
+                built
+            })
+            .await
+            .clone();
+        let mut b = self.building.lock().unwrap_or_else(|e| e.into_inner());
+        if b.get(&seg.hash).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+            b.remove(&seg.hash);
+        }
+        result
+    }
+}
+
+/// Limits applied to every request.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_concurrent_requests: usize,
+    pub request_timeout: Duration,
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let mut r = Router::new()
         .route("/healthz", get(healthz))
         .route("/v/{id}/master.m3u8", get(master))
-        .route("/v/{id}/{rendition}/{file}", get(rendition_file))
-        .fallback(|| async { not_found() })
-        .with_state(library)
+        .route("/v/{id}/{rendition}/{file}", get(rendition_file));
+    if state.options.metrics {
+        r = r.route("/metrics", get(metrics));
+    }
+    r.fallback(|| async { not_found() })
+        .layer(middleware::from_fn_with_state(state.clone(), count))
+        .with_state(state)
+}
+
+/// [`router`] with a request timeout and a cap on requests handled at once.
+pub fn router_with_limits(state: Arc<AppState>, limits: Limits) -> Router {
+    router(state)
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            limits.request_timeout,
+        ))
+        .layer(tower::limit::ConcurrencyLimitLayer::new(
+            limits.max_concurrent_requests,
+        ))
+}
+
+fn kind_of(path: &str) -> Kind {
+    let Some(rest) = path.strip_prefix("/v/") else {
+        return Kind::Other;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        [_, "master.m3u8"] => Kind::Master,
+        [_, _, file] => match parse_file(file) {
+            Some(FileRequest::Media) => Kind::Media,
+            Some(FileRequest::Init { .. }) => Kind::Init,
+            Some(FileRequest::Segment { .. }) => Kind::Segment,
+            None => Kind::Other,
+        },
+        _ => Kind::Other,
+    }
+}
+
+async fn count(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let kind = kind_of(req.uri().path());
+    let head = req.method() == Method::HEAD;
+    let res = next.run(req).await;
+    let bytes = if head {
+        0
+    } else {
+        res.body().size_hint().exact().unwrap_or(0) as usize
+    };
+    state.metrics.request(kind, res.status().as_u16(), bytes);
+    res
 }
 
 async fn healthz() -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], "ok\n")
+}
+
+async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        state.metrics.render(&state.gauges()),
+    )
 }
 
 fn not_found() -> Response {
@@ -40,11 +236,34 @@ fn not_found() -> Response {
         .into_response()
 }
 
-async fn master(State(lib): State<Arc<Library>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    match lib.videos.get(&id) {
-        Some(v) => respond(&headers, &v.master, PLAYLIST, SHORT),
-        None => not_found(),
+async fn master(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let Some(v) = state.video(&id) else {
+        return not_found();
+    };
+    let hints = Hints::from_request(&headers, query.as_deref());
+    let sizes: Vec<(u32, u32)> = v
+        .renditions
+        .iter()
+        .map(|r| (r.width.into(), r.height.into()))
+        .collect();
+    let asset = v.master_for(&select::select(&sizes, &hints));
+    let mut h = base_headers(&asset.hash, SHORT);
+    h.insert(header::VARY, HeaderValue::from_static(select::VARY));
+    if state.options.client_hints {
+        h.insert(
+            HeaderName::from_static("accept-ch"),
+            HeaderValue::from_static(select::ACCEPT_CH),
+        );
     }
+    if not_modified(&headers, &asset.hash) {
+        return (StatusCode::NOT_MODIFIED, h).into_response();
+    }
+    full(h, PLAYLIST, asset.data)
 }
 
 /// What the last path segment asks for.
@@ -74,64 +293,132 @@ pub fn parse_file(file: &str) -> Option<FileRequest<'_>> {
 }
 
 async fn rendition_file(
-    State(lib): State<Arc<Library>>,
+    State(state): State<Arc<AppState>>,
     Path((id, rendition, file)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(r) = lib.videos.get(&id).and_then(|v| v.rendition(&rendition)) else {
+    let Some(v) = state.video(&id) else {
         return not_found();
     };
+    let Some(ri) = v.renditions.iter().position(|r| r.name == rendition) else {
+        return not_found();
+    };
+    let r = &v.renditions[ri];
     match parse_file(&file) {
-        Some(FileRequest::Media) => respond(&headers, &r.media, PLAYLIST, SHORT),
-        Some(FileRequest::Init { hash }) if hash == r.init.hash => respond(&headers, &r.init, MP4, IMMUTABLE),
+        Some(FileRequest::Media) => {
+            let h = base_headers(&r.media.hash, SHORT);
+            if not_modified(&headers, &r.media.hash) {
+                return (StatusCode::NOT_MODIFIED, h).into_response();
+            }
+            full(h, PLAYLIST, r.media.data.clone())
+        }
+        Some(FileRequest::Init { hash }) if hash == r.init.hash => {
+            media_body(&headers, &r.init.hash, r.init.data.clone())
+        }
         Some(FileRequest::Segment { n, hash }) => match r.segments.get(n) {
-            Some(s) if s.hash == hash => respond(&headers, s, MP4, IMMUTABLE),
+            Some(s) if s.hash == hash => {
+                // Answer revalidation before building a lazy segment.
+                if not_modified(&headers, &s.hash) {
+                    return (StatusCode::NOT_MODIFIED, media_headers(&s.hash)).into_response();
+                }
+                match state.segment(&v, ri, n).await {
+                    Ok(data) => media_body(&headers, &s.hash, data),
+                    Err(_) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::CACHE_CONTROL, "no-store"), (header::RETRY_AFTER, "2")],
+                        "segment unavailable\n",
+                    )
+                        .into_response(),
+                }
+            }
             _ => not_found(),
         },
         _ => not_found(),
     }
 }
 
-fn respond(req: &HeaderMap, asset: &Asset, content_type: &'static str, cache: &'static str) -> Response {
-    let etag = format!("\"{}\"", asset.hash);
-    let etag = HeaderValue::from_str(&etag).expect("hex is a valid header value");
+fn base_headers(hash: &str, cache: &'static str) -> HeaderMap {
+    let etag = HeaderValue::from_str(&format!("\"{hash}\"")).expect("hex is a valid header value");
     let mut h = HeaderMap::new();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-    h.insert(header::ETAG, etag.clone());
+    h.insert(header::ETAG, etag);
     // Public media for players on other origins (hls.js uses fetch/XHR).
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    h
+}
 
-    if if_none_match(req, &etag) {
-        return (StatusCode::NOT_MODIFIED, h).into_response();
-    }
+fn media_headers(hash: &str) -> HeaderMap {
+    let mut h = base_headers(hash, IMMUTABLE);
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h
+}
+
+fn full(mut h: HeaderMap, content_type: &'static str, body: Bytes) -> Response {
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    let body: Bytes = asset.data.clone();
     (StatusCode::OK, h, body).into_response()
 }
 
-fn if_none_match(req: &HeaderMap, etag: &HeaderValue) -> bool {
+/// Init or media segment: whole, or one byte range of it.
+fn media_body(req: &HeaderMap, hash: &str, data: Bytes) -> Response {
+    let mut h = media_headers(hash);
+    if not_modified(req, hash) {
+        return (StatusCode::NOT_MODIFIED, h).into_response();
+    }
+    let len = data.len() as u64;
+    // If-Range with another validator: the client's copy is stale, send it all.
+    let if_range_ok = req
+        .get(header::IF_RANGE)
+        .is_none_or(|v| v.as_bytes() == format!("\"{hash}\"").as_bytes());
+    let range = req.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let wanted = if if_range_ok {
+        range::parse(range, len)
+    } else {
+        ByteRange::Full
+    };
+    match wanted {
+        ByteRange::Full => full(h, MP4, data),
+        ByteRange::Partial(a, b) => {
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(MP4));
+            h.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {a}-{b}/{len}")).expect("ascii"),
+            );
+            let body = data.slice(a as usize..=b as usize);
+            (StatusCode::PARTIAL_CONTENT, h, body).into_response()
+        }
+        ByteRange::Unsatisfiable => {
+            h.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{len}")).expect("ascii"),
+            );
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response()
+        }
+    }
+}
+
+fn not_modified(req: &HeaderMap, hash: &str) -> bool {
+    let etag = format!("\"{hash}\"");
     req.get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .any(|v| {
             v.split(',')
                 .map(str::trim)
-                .any(|t| t == "*" || t.trim_start_matches("W/").as_bytes() == etag.as_bytes())
+                .any(|t| t == "*" || t.trim_start_matches("W/") == etag)
         })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::build_video;
-    use crate::source::parse;
-    use crate::test_util::fixture;
+    use crate::library::Residency;
+    use crate::library::tests::video_with;
     use axum::body::Body;
-    use axum::http::Request;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -164,25 +451,34 @@ mod tests {
         }
     }
 
-    fn app() -> (Router, Arc<Library>) {
-        let files = ["aligned-360-h264.mp4", "aligned-180-h264.mp4"];
-        let sources = files.iter().map(|f| parse(fixture(f)).unwrap()).collect();
-        let v = build_video("demo", 2.0, &["hi", "lo"], sources).unwrap();
+    const FILES: [&str; 4] = [
+        "aligned-360-h264.mp4",
+        "aligned-180-h264.mp4",
+        "aligned-180-av1.mp4",
+        "aligned-180-hevc.mp4",
+    ];
+
+    fn state_with(residency: Residency, options: Options) -> Arc<AppState> {
+        let v = video_with("demo", &FILES, 2.0, residency).unwrap();
         let mut lib = Library::default();
         lib.videos.insert("demo".into(), Arc::new(v));
-        let lib = Arc::new(lib);
-        (router(lib.clone()), lib)
+        AppState::new(lib, options)
     }
 
-    async fn call(
+    fn app() -> (Router, Arc<AppState>) {
+        let s = state_with(Residency::Prebuilt, Options::default());
+        (router(s.clone()), s)
+    }
+
+    async fn send(
         app: &Router,
         method: &str,
         uri: &str,
-        inm: Option<&str>,
+        headers: &[(&str, &str)],
     ) -> (StatusCode, HeaderMap, Bytes) {
-        let mut req = Request::builder().method(method).uri(uri);
-        if let Some(t) = inm {
-            req = req.header(header::IF_NONE_MATCH, t);
+        let mut req = axum::http::Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
         }
         let res = app
             .clone()
@@ -197,32 +493,60 @@ mod tests {
         )
     }
 
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        inm: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        match inm {
+            Some(t) => send(app, method, uri, &[("if-none-match", t)]).await,
+            None => send(app, method, uri, &[]).await,
+        }
+    }
+
+    fn seg_url(s: &AppState, r: &str, n: usize) -> (String, Bytes) {
+        let lib = s.library();
+        let rend = lib.videos["demo"].rendition(r).unwrap();
+        let seg = &rend.segments[n];
+        let data = seg.data.clone().unwrap_or_else(|| rend.build_segment(n).unwrap());
+        (format!("/v/demo/{r}/{n}.{}.m4s", seg.hash), data)
+    }
+
     #[tokio::test]
     async fn serves_all_urls() {
-        let (app, lib) = app();
-        let r = lib.videos["demo"].rendition("lo").unwrap();
+        let (app, state) = app();
+        let lib = state.library();
+        let r = lib.videos["demo"].rendition("aligned-180-h264").unwrap();
 
         let (s, h, b) = call(&app, "GET", "/v/demo/master.m3u8", None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(h[header::CACHE_CONTROL], SHORT);
         assert_eq!(h[header::CONTENT_TYPE], PLAYLIST);
-        assert!(std::str::from_utf8(&b).unwrap().contains("lo/media.m3u8"));
+        assert!(
+            std::str::from_utf8(&b)
+                .unwrap()
+                .contains("aligned-180-h264/media.m3u8")
+        );
 
-        let (s, _, b) = call(&app, "GET", "/v/demo/lo/media.m3u8", None).await;
+        let (s, h, b) = call(&app, "GET", "/v/demo/aligned-180-h264/media.m3u8", None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, r.media.data);
+        assert!(h.get(header::VARY).is_none() && h.get(header::ACCEPT_RANGES).is_none());
 
-        let init = format!("/v/demo/lo/init.{}.mp4", r.init.hash);
+        let init = format!("/v/demo/aligned-180-h264/init.{}.mp4", r.init.hash);
         let (s, h, b) = call(&app, "GET", &init, None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(h[header::CACHE_CONTROL], IMMUTABLE);
+        assert_eq!(h[header::ACCEPT_RANGES], "bytes");
         assert_eq!(b, r.init.data);
 
-        let seg = format!("/v/demo/lo/3.{}.m4s", r.segments[3].hash);
+        let (seg, data) = seg_url(&state, "aligned-180-h264", 3);
         let (s, h, b) = call(&app, "GET", &seg, None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(h[header::ETAG], format!("\"{}\"", r.segments[3].hash));
-        assert_eq!(b, r.segments[3].data);
+        assert!(h.get(header::VARY).is_none());
+        assert_eq!(b, data);
 
         let (s, h, b) = call(&app, "HEAD", &seg, None).await;
         assert_eq!(s, StatusCode::OK);
@@ -241,23 +565,240 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_names_are_404() {
-        let (app, lib) = app();
-        let r = lib.videos["demo"].rendition("lo").unwrap();
+        let (app, state) = app();
+        let lib = state.library();
+        let r = lib.videos["demo"].rendition("aligned-180-h264").unwrap();
         let good = &r.segments[0].hash;
         for uri in [
             "/v/nope/master.m3u8".to_string(),
             "/v/demo/nope/media.m3u8".into(),
-            "/v/demo/lo/init.0000.mp4".into(),
-            "/v/demo/lo/0.0000.m4s".into(),
-            format!("/v/demo/lo/99.{good}.m4s"),
-            format!("/v/demo/lo/1.{good}.m4s"),
+            "/v/demo/aligned-180-h264/init.0000.mp4".into(),
+            "/v/demo/aligned-180-h264/0.0000.m4s".into(),
+            format!("/v/demo/aligned-180-h264/99.{good}.m4s"),
+            format!("/v/demo/aligned-180-h264/1.{good}.m4s"),
             "/v/demo/../../etc/passwd".into(),
-            "/v/demo/lo/..%2f..%2fCargo.toml".into(),
-            "/v/%2e%2e/lo/media.m3u8".into(),
+            "/v/demo/aligned-180-h264/..%2f..%2fCargo.toml".into(),
+            "/v/%2e%2e/aligned-180-h264/media.m3u8".into(),
             "/".into(),
         ] {
             let (s, _, _) = call(&app, "GET", &uri, None).await;
             assert_eq!(s, StatusCode::NOT_FOUND, "{uri}");
         }
+    }
+
+    fn listed(body: &Bytes) -> Vec<String> {
+        std::str::from_utf8(body)
+            .unwrap()
+            .lines()
+            .filter(|l| l.ends_with("/media.m3u8"))
+            .map(|l| l.trim_end_matches("/media.m3u8").to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn master_follows_hints() {
+        let (app, _) = app();
+        let url = "/v/demo/master.m3u8";
+        let (_, h, b) = call(&app, "GET", url, None).await;
+        assert_eq!(listed(&b).len(), 4);
+        assert_eq!(h[header::VARY], select::VARY);
+        assert_eq!(h["accept-ch"], select::ACCEPT_CH);
+        let all_etag = h[header::ETAG].clone();
+
+        // 320 device px: the 320-wide renditions (three codecs) plus the next size up (640).
+        let vp = [("sec-ch-viewport-width", "160"), ("sec-ch-dpr", "2")];
+        let (_, h, b) = send(&app, "GET", url, &vp).await;
+        assert_eq!(listed(&b).len(), 4);
+        assert_eq!(h[header::ETAG], all_etag);
+
+        let (_, h, b) = send(&app, "GET", "/v/demo/master.m3u8?max=180", &[]).await;
+        assert_eq!(
+            listed(&b),
+            ["aligned-180-h264", "aligned-180-av1", "aligned-180-hevc"]
+        );
+        assert_ne!(h[header::ETAG], all_etag);
+        let small = h[header::ETAG].to_str().unwrap().to_string();
+
+        let (s, h, b) = send(
+            &app,
+            "GET",
+            "/v/demo/master.m3u8?max=180",
+            &[("if-none-match", &small)],
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED);
+        assert!(b.is_empty());
+        assert_eq!(h[header::VARY], select::VARY);
+
+        let (_, _, b) = send(&app, "GET", url, &[("save-data", "on")]).await;
+        assert_eq!(listed(&b).len(), 4); // all at or below 480
+
+        let s = state_with(
+            Residency::Prebuilt,
+            Options {
+                client_hints: false,
+                ..Options::default()
+            },
+        );
+        let (_, h, _) = call(&router(s), "GET", url, None).await;
+        assert!(h.get("accept-ch").is_none());
+        assert_eq!(h[header::VARY], select::VARY);
+    }
+
+    #[tokio::test]
+    async fn ranges() {
+        let (app, state) = app();
+        let (seg, data) = seg_url(&state, "aligned-360-h264", 1);
+        let len = data.len();
+
+        let (s, h, b) = send(&app, "GET", &seg, &[("range", "bytes=0-99")]).await;
+        assert_eq!(s, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(h[header::CONTENT_RANGE], format!("bytes 0-99/{len}"));
+        assert_eq!(b, data.slice(0..100));
+
+        let (s, _, b) = send(&app, "GET", &seg, &[("range", "bytes=-10")]).await;
+        assert_eq!(s, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(b, data.slice(len - 10..));
+
+        let (s, h, b) = send(&app, "GET", &seg, &[("range", &format!("bytes={len}-"))]).await;
+        assert_eq!(s, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(h[header::CONTENT_RANGE], format!("bytes */{len}"));
+        assert!(b.is_empty());
+
+        // If-Range with a stale validator: the whole body.
+        let stale = [("range", "bytes=0-9"), ("if-range", "\"other\"")];
+        let (s, _, b) = send(&app, "GET", &seg, &stale).await;
+        assert_eq!((s, b.len()), (StatusCode::OK, len));
+
+        let lib = state.library();
+        let r = lib.videos["demo"].rendition("aligned-360-h264").unwrap();
+        let init = format!("/v/demo/aligned-360-h264/init.{}.mp4", r.init.hash);
+        let (s, _, b) = send(&app, "GET", &init, &[("range", "bytes=4-7")]).await;
+        assert_eq!((s, &b[..]), (StatusCode::PARTIAL_CONTENT, &b"ftyp"[..]));
+
+        // Playlists ignore Range.
+        let (s, _, _) = send(
+            &app,
+            "GET",
+            "/v/demo/aligned-360-h264/media.m3u8",
+            &[("range", "bytes=0-1")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn lazy_segments_use_the_bounded_cache() {
+        let probe = state_with(Residency::Lazy, Options::default());
+        let resident = probe.library().resident_bytes() as u64;
+        let one = probe.library().videos["demo"].renditions[0].segments[0].len as u64;
+        // Room for about two segments of the largest rendition.
+        let limit = resident + 2 * one + one / 2;
+        let state = state_with(
+            Residency::Lazy,
+            Options {
+                memory_limit: Some(limit),
+                ..Options::default()
+            },
+        );
+        let app = router(state.clone());
+        for round in 0..2 {
+            for n in 0..4 {
+                let (url, data) = seg_url(&state, "aligned-360-h264", n);
+                let (s, _, b) = call(&app, "GET", &url, None).await;
+                assert_eq!(s, StatusCode::OK, "round {round} segment {n}");
+                assert_eq!(b, data);
+                let g = state.gauges();
+                assert!(g.resident_bytes as u64 + g.cache_bytes as u64 <= limit);
+            }
+        }
+        let m = &state.metrics;
+        let hits = m.cache_hits.load(Relaxed);
+        let misses = m.cache_misses.load(Relaxed);
+        assert_eq!(hits + misses, 8);
+        assert!(misses >= 5, "{misses}");
+        assert!(state.cache.stats().evictions >= 3);
+
+        // Repeated requests for one segment hit the cache.
+        let (url, _) = seg_url(&state, "aligned-180-h264", 0);
+        for _ in 0..3 {
+            call(&app, "GET", &url, None).await;
+        }
+        assert!(m.cache_hits.load(Relaxed) >= hits + 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_misses_build_once() {
+        let state = state_with(
+            Residency::Lazy,
+            Options {
+                memory_limit: Some(u64::MAX),
+                ..Options::default()
+            },
+        );
+        let (url, data) = seg_url(&state, "aligned-360-h264", 2);
+        let app = router(state.clone());
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let app = app.clone();
+                let url = url.clone();
+                tokio::spawn(async move { call(&app, "GET", &url, None).await })
+            })
+            .collect();
+        for t in tasks {
+            let (s, _, b) = t.await.unwrap();
+            assert_eq!((s, b), (StatusCode::OK, data.clone()));
+        }
+        assert_eq!(state.metrics.cache_misses.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint() {
+        let (app, state) = app();
+        call(&app, "GET", "/v/demo/master.m3u8", None).await;
+        call(&app, "GET", "/nope", None).await;
+        let (seg, data) = seg_url(&state, "aligned-180-h264", 0);
+        call(&app, "GET", &seg, None).await;
+        call(&app, "HEAD", &seg, None).await;
+        let (s, h, b) = call(&app, "GET", "/metrics", None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            h[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain; version=0.0.4")
+        );
+        let text = std::str::from_utf8(&b).unwrap();
+        crate::metrics::tests::check_exposition(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert!(text.contains("seseragi_requests_total{kind=\"master\",status=\"200\"} 1\n"));
+        assert!(text.contains("seseragi_requests_total{kind=\"other\",status=\"404\"} 1\n"));
+        assert!(text.contains("seseragi_requests_total{kind=\"segment\",status=\"200\"} 2\n"));
+        assert!(text.contains(&format!(
+            "seseragi_response_bytes_total{{kind=\"segment\"}} {}\n",
+            data.len()
+        )));
+        assert!(text.contains("seseragi_videos 1\n"));
+
+        let off = state_with(
+            Residency::Prebuilt,
+            Options {
+                metrics: false,
+                ..Options::default()
+            },
+        );
+        let (s, _, _) = call(&router(off), "GET", "/metrics", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn swap_keeps_requests_on_their_video() {
+        let (app, state) = app();
+        let old = state.video("demo").unwrap();
+        let (seg, data) = seg_url(&state, "aligned-180-h264", 0);
+        state.swap(Library::default());
+        // The old Arc still serves; new requests see the new library.
+        assert_eq!(old.renditions[1].segments[0].data.as_ref().unwrap(), &data);
+        let (s, _, _) = call(&app, "GET", &seg, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
     }
 }

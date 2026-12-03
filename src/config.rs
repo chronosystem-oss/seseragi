@@ -13,8 +13,83 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Base for relative rendition paths. Default: the directory of the config file.
     pub media_dir: Option<PathBuf>,
+    /// Bytes of media to hold. Unset: every segment is built at load and kept.
+    #[serde(default)]
+    pub memory_limit: Option<ByteSize>,
+    /// Send `Accept-CH` with master playlists.
+    #[serde(default = "yes")]
+    pub client_hints: bool,
+    /// Serve `/metrics`.
+    #[serde(default = "yes")]
+    pub metrics: bool,
+    /// Poll the config and rendition files and reload when they change.
+    #[serde(default)]
+    pub watch: bool,
+    #[serde(default = "default_watch_interval")]
+    pub watch_interval_seconds: f64,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    #[serde(default = "default_max_concurrent_requests")]
+    pub max_concurrent_requests: usize,
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_seconds: f64,
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_seconds: f64,
     #[serde(default, rename = "video")]
     pub videos: Vec<VideoConfig>,
+}
+
+/// A byte count: an integer, or a string such as `"512MiB"`, `"1.5GB"`, `"800k"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteSize(pub u64);
+
+impl std::str::FromStr for ByteSize {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        let split = s
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(s.len());
+        let (num, unit) = s.split_at(split);
+        let n: f64 = num.parse().map_err(|_| format!("{s:?} is not a size"))?;
+        let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+            "" | "b" => 1,
+            "k" | "kb" => 1000,
+            "m" | "mb" => 1000u64.pow(2),
+            "g" | "gb" => 1000u64.pow(3),
+            "t" | "tb" => 1000u64.pow(4),
+            "ki" | "kib" => 1 << 10,
+            "mi" | "mib" => 1 << 20,
+            "gi" | "gib" => 1 << 30,
+            "ti" | "tib" => 1 << 40,
+            u => {
+                return Err(format!(
+                    "unknown size unit {u:?} (use B, KB, MB, GB, KiB, MiB, GiB)"
+                ));
+            }
+        };
+        let bytes = n * mult as f64;
+        if !bytes.is_finite() || bytes >= u64::MAX as f64 {
+            return Err(format!("{s:?} is too large"));
+        }
+        Ok(ByteSize(bytes as u64))
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteSize {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Int(u64),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Int(n) => Ok(ByteSize(n)),
+            Raw::Text(t) => t.parse().map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +108,30 @@ fn default_listen() -> SocketAddr {
 
 fn default_segment_seconds() -> f64 {
     4.0
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_watch_interval() -> f64 {
+    2.0
+}
+
+fn default_max_connections() -> usize {
+    1024
+}
+
+fn default_max_concurrent_requests() -> usize {
+    256
+}
+
+fn default_request_timeout() -> f64 {
+    30.0
+}
+
+fn default_idle_timeout() -> f64 {
+    60.0
 }
 
 /// A video with its renditions resolved to (URL name, file path).
@@ -64,7 +163,37 @@ impl Config {
         Ok((config, plans))
     }
 
+    fn check_limits(&self) -> anyhow::Result<()> {
+        let secs = |v: f64, name: &str, range: std::ops::RangeInclusive<f64>| {
+            anyhow::ensure!(
+                range.contains(&v),
+                "{name} must be between {} and {}",
+                range.start(),
+                range.end()
+            );
+            Ok(())
+        };
+        secs(
+            self.watch_interval_seconds,
+            "watch_interval_seconds",
+            0.1..=3600.0,
+        )?;
+        secs(
+            self.request_timeout_seconds,
+            "request_timeout_seconds",
+            0.1..=3600.0,
+        )?;
+        secs(self.idle_timeout_seconds, "idle_timeout_seconds", 0.1..=86400.0)?;
+        anyhow::ensure!(self.max_connections >= 1, "max_connections must be at least 1");
+        anyhow::ensure!(
+            self.max_concurrent_requests >= 1,
+            "max_concurrent_requests must be at least 1"
+        );
+        Ok(())
+    }
+
     pub fn plan(&self, base: &Path) -> anyhow::Result<Vec<VideoPlan>> {
+        self.check_limits()?;
         let mut ids = HashSet::new();
         let mut plans = Vec::new();
         for v in &self.videos {
@@ -184,5 +313,30 @@ mod tests {
         assert!(plan("[[video]]\nid = \"x\"\nrenditions = [\"a.mp4\"]\n[[video]]\nid = \"x\"\nrenditions = [\"a.mp4\"]").is_err());
         assert!(plan("[[video]]\nid = \"x\"\nrenditions = [\"a.mp4\"]\nsegment_seconds = 0").is_err());
         assert!(plan("unknown = 1").is_err());
+        assert!(plan("max_connections = 0").is_err());
+        assert!(plan("request_timeout_seconds = 0").is_err());
+        assert!(plan("memory_limit = \"12 parsecs\"").is_err());
+    }
+
+    #[test]
+    fn options_and_sizes() {
+        let c: Config =
+            toml::from_str("memory_limit = \"100MB\"\nwatch = true\nclient_hints = false").unwrap();
+        assert_eq!(c.memory_limit, Some(ByteSize(100_000_000)));
+        assert!(c.watch && !c.client_hints && c.metrics);
+        assert_eq!(c.max_connections, 1024);
+        let c: Config = toml::from_str("memory_limit = 4096").unwrap();
+        assert_eq!(c.memory_limit, Some(ByteSize(4096)));
+        for (text, n) in [
+            ("512MiB", 512 << 20),
+            ("1.5 GB", 1_500_000_000),
+            ("800k", 800_000),
+            ("7", 7),
+        ] {
+            assert_eq!(text.parse::<ByteSize>(), Ok(ByteSize(n)), "{text}");
+        }
+        for bad in ["", "MB", "1.2.3MB", "-5MB", "1e30GB", "5 XB"] {
+            assert!(bad.parse::<ByteSize>().is_err(), "{bad}");
+        }
     }
 }

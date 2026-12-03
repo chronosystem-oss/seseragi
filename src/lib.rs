@@ -5,10 +5,16 @@
 #![forbid(unsafe_code)]
 
 pub mod align;
+pub mod cache;
 pub mod codec;
 pub mod config;
 pub mod fmp4;
 pub mod library;
+pub mod metrics;
+pub mod net;
+pub mod range;
+pub mod reload;
+pub mod select;
 pub mod server;
 pub mod source;
 

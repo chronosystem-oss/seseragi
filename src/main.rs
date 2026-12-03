@@ -3,9 +3,14 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use seseragi::config::Config;
-use seseragi::library::Library;
+use seseragi::library::{self, Library, Residency};
+use seseragi::net::LimitedListener;
+use seseragi::reload;
+use seseragi::server::{AppState, Limits, Options};
+use tokio::sync::Notify;
 
 const USAGE: &str = "usage: seseragi [--check] <config.toml>\n\n  --check   load and validate every video, print a summary and exit";
 
@@ -53,10 +58,11 @@ fn main() -> ExitCode {
 
 fn run(path: &std::path::Path, check: bool) -> anyhow::Result<ExitCode> {
     let (config, plans) = Config::from_file(path)?;
-    let library = Library::load(&plans);
-    let failed = plans.len() - library.videos.len();
+    let limit = config.memory_limit.map(|b| b.0);
 
     if check {
+        // Segment bytes are only needed for their hashes here.
+        let (library, report) = Library::load(&plans, Residency::Lazy, None);
         for plan in &plans {
             let Some(v) = library.videos.get(&plan.id) else {
                 continue;
@@ -76,18 +82,64 @@ fn run(path: &std::path::Path, check: bool) -> anyhow::Result<ExitCode> {
                 );
             }
         }
-        return Ok(if failed == 0 {
+        let total: usize = library.videos.values().map(|v| v.segment_bytes()).sum();
+        let residency = library::residency_for(&plans, limit);
+        println!(
+            "segments total {:.1} MiB: {}",
+            total as f64 / 1048576.0,
+            match residency {
+                Residency::Prebuilt => "all prebuilt in memory",
+                Residency::Lazy => "built on request, cached up to memory_limit",
+            }
+        );
+        return Ok(if report.failed.is_empty() {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
         });
     }
 
+    let residency = library::residency_for(&plans, limit);
+    let started = std::time::Instant::now();
+    let (library, _) = Library::load(&plans, residency, None);
+    let state = AppState::new(
+        library,
+        Options {
+            client_hints: config.client_hints,
+            metrics: config.metrics,
+            memory_limit: limit,
+        },
+    );
+    state.metrics.library_built(started.elapsed());
+    let limits = Limits {
+        max_concurrent_requests: config.max_concurrent_requests,
+        request_timeout: Duration::from_secs_f64(config.request_timeout_seconds),
+    };
+    let config_path = path.to_path_buf();
+
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(config.listen).await?;
-        tracing::info!(addr = %listener.local_addr()?, videos = library.videos.len(), "listening");
-        let app = seseragi::server::router(Arc::new(library));
+        let tcp = tokio::net::TcpListener::bind(config.listen).await?;
+        tracing::info!(
+            addr = %tcp.local_addr()?,
+            videos = state.library().videos.len(),
+            ?residency,
+            "listening"
+        );
+        let trigger = Arc::new(Notify::new());
+        tokio::spawn(reload::run(state.clone(), config_path.clone(), trigger.clone()));
+        #[cfg(unix)]
+        tokio::spawn(reload::on_sighup(trigger.clone()));
+        if config.watch {
+            let every = Duration::from_secs_f64(config.watch_interval_seconds);
+            tokio::spawn(reload::watch(config_path, every, trigger));
+        }
+        let listener = LimitedListener::new(
+            tcp,
+            config.max_connections,
+            Duration::from_secs_f64(config.idle_timeout_seconds),
+        );
+        let app = seseragi::server::router_with_limits(state, limits);
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown())
             .await?;

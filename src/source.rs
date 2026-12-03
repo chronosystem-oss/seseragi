@@ -1,5 +1,5 @@
-//! Reads one rendition MP4: finds `moov`, expands the sample tables and keeps the file bytes so
-//! that samples can be sliced out without another read.
+//! Reads one rendition MP4: finds `moov` and expands the sample tables. Sample bytes are read
+//! later through [`ReadAt`], from memory or straight from the file.
 
 use bytes::Bytes;
 use mp4_atom::{Atom, Codec, Decode, FourCC, Moov, Trak};
@@ -13,6 +13,80 @@ pub const NON_SYNC_FLAGS: u32 = 0x0101_0000;
 
 /// Hard limit on samples per track, so a corrupt `stsz` cannot make us allocate without bound.
 const MAX_SAMPLES: u32 = 20_000_000;
+/// Hard limit on the `moov` box, read into memory whole.
+const MAX_MOOV: u64 = 256 << 20;
+
+/// Random access to the bytes of one rendition file.
+pub trait ReadAt: Send + Sync {
+    fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Exactly `len` bytes at `offset`, or an error (never a short read).
+    fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Bytes>;
+}
+
+fn eof() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "read past the end")
+}
+
+impl ReadAt for Bytes {
+    fn len(&self) -> u64 {
+        Bytes::len(self) as u64
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Bytes> {
+        let start = usize::try_from(offset).map_err(|_| eof())?;
+        let end = start.checked_add(len).ok_or_else(eof)?;
+        if end > Bytes::len(self) {
+            return Err(eof());
+        }
+        Ok(self.slice(start..end))
+    }
+}
+
+/// An open file. Keeping it open lets a file replaced by rename still be read until reload.
+#[derive(Debug)]
+pub struct FileReader {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl FileReader {
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+}
+
+impl ReadAt for FileReader {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Bytes> {
+        let mut buf = vec![0u8; len];
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut buf, offset)?;
+        #[cfg(windows)]
+        {
+            let mut done = 0;
+            while done < len {
+                let n = std::os::windows::fs::FileExt::seek_read(
+                    &self.file,
+                    &mut buf[done..],
+                    offset + done as u64,
+                )?;
+                if n == 0 {
+                    return Err(eof());
+                }
+                done += n;
+            }
+        }
+        Ok(Bytes::from(buf))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sample {
@@ -61,20 +135,15 @@ impl Track {
         }
         self.duration_seconds() / self.samples.len() as f64
     }
-
-    pub fn data<'a>(&self, file: &'a Bytes, s: &Sample) -> &'a [u8] {
-        // Bounds were checked when the table was built.
-        &file[s.offset as usize..s.offset as usize + s.size as usize]
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Source {
-    pub data: Bytes,
     pub moov: Moov,
     pub video: Track,
     pub video_info: VideoInfo,
     pub audio: Option<(Track, AudioInfo)>,
+    pub file_len: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,41 +162,50 @@ fn err<T>(msg: impl Into<String>) -> Result<T, LoadError> {
 }
 
 /// Byte range of each top-level box: (kind, start of box, end of box).
-fn top_level_boxes(data: &[u8]) -> Result<Vec<(FourCC, usize, usize)>, LoadError> {
+fn top_level_boxes(r: &dyn ReadAt) -> Result<Vec<(FourCC, u64, u64)>, LoadError> {
+    let len = r.len();
+    let io = |pos: u64, e: std::io::Error| LoadError(format!("cannot read box header at byte {pos}: {e}"));
     let mut boxes = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let rest = &data[pos..];
-        if rest.len() < 8 {
+    let mut pos = 0u64;
+    while pos < len {
+        let rest = len - pos;
+        if rest < 8 {
             return err(format!("truncated box header at byte {pos}"));
         }
-        let size32 = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
-        let kind = FourCC::new(&[rest[4], rest[5], rest[6], rest[7]]);
+        let h = r.read_at(pos, 8).map_err(|e| io(pos, e))?;
+        let size32 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
+        let kind = FourCC::new(&[h[4], h[5], h[6], h[7]]);
         let (size, header) = match size32 {
-            0 => (rest.len() as u64, 8u64),
+            0 => (rest, 8u64),
             1 => {
-                if rest.len() < 16 {
+                if rest < 16 {
                     return err(format!("truncated large box header at byte {pos}"));
                 }
+                let l = r.read_at(pos + 8, 8).map_err(|e| io(pos, e))?;
                 let mut b = [0u8; 8];
-                b.copy_from_slice(&rest[8..16]);
+                b.copy_from_slice(&l);
                 (u64::from_be_bytes(b), 16)
             }
             n => (u64::from(n), 8),
         };
-        if size < header || size > rest.len() as u64 {
+        if size < header || size > rest {
             return err(format!("box '{kind}' at byte {pos} has invalid size {size}"));
         }
-        let end = pos + size as usize;
-        boxes.push((kind, pos, end));
-        pos = end;
+        boxes.push((kind, pos, pos + size));
+        pos += size;
     }
     Ok(boxes)
 }
 
 /// Parses a whole MP4 file held in memory.
 pub fn parse(data: Bytes) -> Result<Source, LoadError> {
-    let boxes = top_level_boxes(&data)?;
+    parse_from(&data)
+}
+
+/// Parses an MP4 file through `r`: reads the top-level box headers and `moov` only.
+pub fn parse_from(r: &dyn ReadAt) -> Result<Source, LoadError> {
+    let file_len = r.len();
+    let boxes = top_level_boxes(r)?;
     let mut moovs = boxes.iter().filter(|b| b.0 == Moov::KIND);
     let Some(&(_, start, end)) = moovs.next() else {
         return err("no 'moov' box (is this an MP4 file?)");
@@ -138,7 +216,17 @@ pub fn parse(data: Bytes) -> Result<Source, LoadError> {
     if boxes.iter().any(|b| b.0 == FourCC::new(b"moof")) {
         return err("fragmented MP4 input is not supported; provide a regular (progressive) MP4");
     }
-    let moov = Moov::decode(&mut &data[start..end]).map_err(|e| LoadError(format!("invalid 'moov': {e}")))?;
+    if end - start > MAX_MOOV {
+        return err(format!(
+            "'moov' is {} bytes, over the {MAX_MOOV} byte limit",
+            end - start
+        ));
+    }
+    let moov_bytes = r
+        .read_at(start, (end - start) as usize)
+        .map_err(|e| LoadError(format!("cannot read 'moov': {e}")))?;
+    let moov = Moov::decode(&mut &moov_bytes[..]).map_err(|e| LoadError(format!("invalid 'moov': {e}")))?;
+    drop(moov_bytes);
 
     let mut video = None;
     let mut audio = None;
@@ -161,10 +249,15 @@ pub fn parse(data: Bytes) -> Result<Source, LoadError> {
     let Some(video) = video else {
         return err("no video track");
     };
+    let movie_timescale = moov.mvhd.timescale;
+    if movie_timescale == 0 {
+        return err("movie timescale is 0");
+    }
 
     let video_codec = single_codec(video)?;
     let video_info = codec::video_info(video_codec).map_err(LoadError)?;
-    let video = build_track(video, data.len() as u64, true)?;
+    let video_edit = Edit::of(video)?;
+    let video = build_track(video, file_len, Some(video_edit.media_time))?;
     if video.samples.is_empty() {
         return err("video track has no samples");
     }
@@ -175,7 +268,11 @@ pub fn parse(data: Bytes) -> Result<Source, LoadError> {
     let audio = match audio {
         Some(trak) => {
             let info = codec::audio_info(single_codec(trak)?).map_err(LoadError)?;
-            let track = build_track(trak, data.len() as u64, false)?;
+            let edit = Edit::of(trak)?;
+            let mut track = build_track(trak, file_len, None)?;
+            // Video time 0 is the origin; place audio relative to it.
+            let offset = edit.offset_from(&video_edit, movie_timescale, track.timescale);
+            align_audio(&mut track, offset)?;
             if track.samples.is_empty() {
                 None
             } else {
@@ -193,12 +290,78 @@ pub fn parse(data: Bytes) -> Result<Source, LoadError> {
     }
 
     Ok(Source {
-        data,
         moov,
         video,
         video_info,
         audio,
+        file_len,
     })
+}
+
+/// The start of a track's edit list: leading empty edits (a delay, in movie timescale units) and
+/// the media time where presentation starts (in track timescale units: B-frame delay, AAC priming).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Edit {
+    pub empty: u64,
+    pub media_time: u64,
+}
+
+impl Edit {
+    pub fn of(trak: &Trak) -> Result<Self, LoadError> {
+        let mut edit = Edit::default();
+        let Some(elst) = trak.edts.as_ref().and_then(|e| e.elst.as_ref()) else {
+            return Ok(edit);
+        };
+        for e in &elst.entries {
+            match e.media_time {
+                None => {
+                    edit.empty = edit.empty.checked_add(e.segment_duration).ok_or_else(|| {
+                        LoadError(format!("track {}: edit list out of range", trak.tkhd.track_id))
+                    })?
+                }
+                Some(t) => {
+                    edit.media_time = t;
+                    break;
+                }
+            }
+        }
+        if edit.media_time > i64::MAX as u64 || edit.empty > i64::MAX as u64 {
+            return err(format!("track {}: edit list out of range", trak.tkhd.track_id));
+        }
+        Ok(edit)
+    }
+
+    /// Presentation offset of this track's samples, in `timescale` units, with `origin`'s first
+    /// presented frame at time 0.
+    pub fn offset_from(&self, origin: &Edit, movie_timescale: u32, timescale: u32) -> i128 {
+        let delay = i128::from(self.empty) - i128::from(origin.empty);
+        delay * i128::from(timescale) / i128::from(movie_timescale) - i128::from(self.media_time)
+    }
+}
+
+/// Moves audio decode times by `offset`. Samples that would end before time 0 (AAC priming) are
+/// dropped; a sample straddling 0 starts at 0, off by less than one audio frame.
+fn align_audio(track: &mut Track, offset: i128) -> Result<(), LoadError> {
+    let range = || LoadError(format!("track {}: edit list out of range", track.track_id));
+    if offset >= 0 {
+        let add = u64::try_from(offset).map_err(|_| range())?;
+        for s in &mut track.samples {
+            s.dts = s.dts.checked_add(add).ok_or_else(range)?;
+        }
+        return Ok(());
+    }
+    let cut = u64::try_from(-offset).map_err(|_| range())?;
+    let hidden = track
+        .samples
+        .partition_point(|s| s.dts.saturating_add(u64::from(s.duration)) <= cut);
+    track.samples.drain(..hidden);
+    if let Some(first) = track.samples.first() {
+        let shift = cut.min(first.dts);
+        for s in &mut track.samples {
+            s.dts -= shift;
+        }
+    }
+    Ok(())
 }
 
 fn single_codec(trak: &Trak) -> Result<&Codec, LoadError> {
@@ -212,8 +375,10 @@ fn single_codec(trak: &Trak) -> Result<&Codec, LoadError> {
     }
 }
 
-/// Expands stts / ctts / stsc / stco / stsz / stss into one entry per sample.
-fn build_track(trak: &Trak, file_len: u64, is_video: bool) -> Result<Track, LoadError> {
+/// Expands stts / ctts / stsc / stco / stsz / stss into one entry per sample. `video_shift` is the video edit's media time: subtracting it from the
+/// composition offsets gives the first frame presentation time 0 (negative offsets, trun v1).
+fn build_track(trak: &Trak, file_len: u64, video_shift: Option<u64>) -> Result<Track, LoadError> {
+    let is_video = video_shift.is_some();
     let id = trak.tkhd.track_id;
     let stbl = &trak.mdia.minf.stbl;
     let timescale = trak.mdia.mdhd.timescale;
@@ -271,19 +436,8 @@ fn build_track(trak: &Trak, file_len: u64, is_video: bool) -> Result<Track, Load
         ctts.resize(count, 0);
     }
 
-    // Edit list: the first non-empty edit says where presentation starts (B-frame delay).
-    // Shifting the composition offsets by it gives presentation time 0 for the first frame,
-    // the CMAF way (negative offsets in trun version 1). Audio priming is left as is.
-    let shift = if is_video {
-        trak.edts
-            .as_ref()
-            .and_then(|e| e.elst.as_ref())
-            .and_then(|elst| elst.entries.iter().find_map(|e| e.media_time))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let shift = i64::try_from(shift).map_err(|_| LoadError(format!("track {id}: edit list out of range")))?;
+    let shift = i64::try_from(video_shift.unwrap_or(0))
+        .map_err(|_| LoadError(format!("track {id}: edit list out of range")))?;
 
     // Offsets from chunks.
     let chunk_offsets: Vec<u64> = match (&stbl.stco, &stbl.co64) {
@@ -406,6 +560,98 @@ mod tests {
         assert_eq!(info.codecs, "mp4a.40.2");
         assert!(a.samples.iter().all(|x| x.sync));
         assert!((a.duration_seconds() - 8.0).abs() < 0.1);
+    }
+
+    fn raw_audio_count(s: &Source) -> usize {
+        let trak = s
+            .moov
+            .trak
+            .iter()
+            .find(|t| t.mdia.hdlr.handler == FourCC::new(b"soun"))
+            .unwrap();
+        match &trak.mdia.minf.stbl.stsz.samples {
+            mp4_atom::StszSamples::Identical { count, .. } => *count as usize,
+            mp4_atom::StszSamples::Different { sizes } => sizes.len(),
+        }
+    }
+
+    #[test]
+    fn aac_priming_is_trimmed() {
+        // elst media_time 1024: the first AAC frame (1024 samples) is encoder delay.
+        let s = parse(fixture("audio-90-h264.mp4")).unwrap();
+        let (a, _) = s.audio.as_ref().unwrap();
+        assert_eq!(a.samples.len(), raw_audio_count(&s) - 1);
+        assert_eq!(a.samples[0].dts, 0);
+        assert_eq!(a.samples[1].dts, 1024);
+        // Video still starts at 0.
+        assert_eq!(s.video.samples[0].pts(), 0);
+    }
+
+    #[test]
+    fn initial_empty_edit_delays_audio() {
+        // ffmpeg folds the priming into the empty edit: 21026 / 44100 s = 0.5 s - 1024 samples.
+        let s = parse(fixture("edit-90-h264.mp4")).unwrap();
+        let (a, _) = s.audio.as_ref().unwrap();
+        assert_eq!(a.samples.len(), raw_audio_count(&s));
+        assert_eq!(a.samples[0].dts, 21026);
+        let first_real = a.seconds(a.samples[1].dts as i64);
+        assert!((first_real - 0.5).abs() < 1e-3, "{first_real}");
+    }
+
+    #[test]
+    fn edit_offsets() {
+        let e = |empty, media_time| Edit { empty, media_time };
+        // Audio priming only.
+        assert_eq!(e(0, 1024).offset_from(&e(0, 0), 1000, 48000), -1024);
+        // Empty edit of 0.5 s (movie timescale 1000) in a 48 kHz track.
+        assert_eq!(e(500, 0).offset_from(&e(0, 0), 1000, 48000), 24000);
+        // Video delayed by 0.25 s: audio moves earlier relative to it.
+        assert_eq!(e(0, 0).offset_from(&e(250, 0), 1000, 48000), -12000);
+    }
+
+    fn audio_track(n: usize, duration: u32) -> Track {
+        Track {
+            track_id: 2,
+            timescale: 48000,
+            samples: (0..n)
+                .map(|i| Sample {
+                    offset: 0,
+                    size: 1,
+                    dts: i as u64 * u64::from(duration),
+                    duration,
+                    cts: 0,
+                    sync: true,
+                })
+                .collect(),
+            trak: Trak::default(),
+        }
+    }
+
+    #[test]
+    fn audio_alignment() {
+        // Opus-like pre-skip 312 in 960-sample frames: nothing is fully hidden, the first
+        // frame starts at 0 (312 samples, 6.5 ms, early).
+        let mut t = audio_track(4, 960);
+        align_audio(&mut t, -312).unwrap();
+        assert_eq!(
+            t.samples.iter().map(|s| s.dts).collect::<Vec<_>>(),
+            [0, 960, 1920, 2880]
+        );
+        // Two full frames hidden, the third straddles 0.
+        let mut t = audio_track(4, 1024);
+        align_audio(&mut t, -2100).unwrap();
+        assert_eq!(t.samples.iter().map(|s| s.dts).collect::<Vec<_>>(), [0, 1024]);
+        // Everything hidden.
+        let mut t = audio_track(2, 1024);
+        align_audio(&mut t, -5000).unwrap();
+        assert!(t.samples.is_empty());
+        // Delay.
+        let mut t = audio_track(2, 1024);
+        align_audio(&mut t, 100).unwrap();
+        assert_eq!(t.samples[0].dts, 100);
+        let mut t = audio_track(1, 1024);
+        t.samples[0].dts = u64::MAX - 5;
+        assert!(align_audio(&mut t, 100).is_err());
     }
 
     #[test]
