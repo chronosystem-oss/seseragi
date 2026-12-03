@@ -9,8 +9,10 @@ use axum::http::HeaderMap;
 /// Renditions at or below this height count as "low" for `Save-Data: on`.
 pub const SAVE_DATA_MAX_HEIGHT: u32 = 480;
 
-/// Request headers that change the master playlist. Also the `Vary` value.
+/// `Vary` of a master playlist when Client Hints are used: the request headers that change it.
 pub const VARY: &str = "Save-Data, Sec-CH-Viewport-Width, Sec-CH-DPR";
+/// `Vary` of a master playlist with `client_hints = false`: only Save-Data is read.
+pub const VARY_NO_CH: &str = "Save-Data";
 /// Client Hints the master playlist asks for.
 pub const ACCEPT_CH: &str = "Sec-CH-Viewport-Width, Sec-CH-DPR";
 
@@ -25,7 +27,8 @@ pub struct Hints {
 }
 
 impl Hints {
-    pub fn from_request(headers: &HeaderMap, query: Option<&str>) -> Self {
+    /// `client_hints = false` ignores `Sec-CH-Viewport-Width` and `Sec-CH-DPR`.
+    pub fn from_request(headers: &HeaderMap, query: Option<&str>, client_hints: bool) -> Self {
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
         let number = |name: &str, range: std::ops::RangeInclusive<f64>| {
             header(name)
@@ -41,8 +44,10 @@ impl Hints {
         });
         Self {
             save_data: header("save-data").is_some_and(|v| v.eq_ignore_ascii_case("on")),
-            viewport_width: number("sec-ch-viewport-width", 1.0..=100_000.0),
-            dpr: number("sec-ch-dpr", 0.1..=16.0),
+            viewport_width: client_hints
+                .then(|| number("sec-ch-viewport-width", 1.0..=100_000.0))
+                .flatten(),
+            dpr: client_hints.then(|| number("sec-ch-dpr", 0.1..=16.0)).flatten(),
             max_height,
         }
     }
@@ -51,6 +56,18 @@ impl Hints {
     pub fn needed_width(&self) -> Option<f64> {
         self.viewport_width.map(|w| w * self.dpr.unwrap_or(1.0))
     }
+}
+
+/// Device widths (viewport width × DPR) at which the selection can change, ascending: every
+/// distinct rendition width but the largest. Requests whose device width falls between the same
+/// two thresholds (below the first, ..., at or above the last) get the same master playlist, so a
+/// front cache can key on that bucket instead of the raw Client Hints.
+pub fn width_thresholds(sizes: &[(u32, u32)]) -> Vec<u32> {
+    let mut w: Vec<u32> = sizes.iter().map(|s| s.0).collect();
+    w.sort_unstable();
+    w.dedup();
+    w.pop();
+    w
 }
 
 /// Indices of `sizes` (width, height per rendition) to list, in their original order.
@@ -189,22 +206,44 @@ mod tests {
     }
 
     #[test]
+    fn thresholds_bound_the_buckets() {
+        assert_eq!(width_thresholds(&SIZES), [640, 854, 1280]);
+        assert_eq!(width_thresholds(&[(1920, 1080)]), Vec::<u32>::new());
+        // Every device width within one bucket gets the same selection, at all DPRs.
+        let t = width_thresholds(&SIZES);
+        let bucket = |w: f64| t.iter().filter(|&&x| f64::from(x) <= w).count();
+        let mut seen = std::collections::HashMap::new();
+        for vw in 1..2500 {
+            for dpr in [1.0, 1.5, 2.0, 2.625, 3.0] {
+                let h = hints(false, Some(f64::from(vw)), Some(dpr), None);
+                let got = select(&SIZES, &h);
+                let b = bucket(f64::from(vw) * dpr);
+                assert_eq!(seen.entry(b).or_insert_with(|| got.clone()), &got, "{vw} x {dpr}");
+            }
+        }
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
     fn parses_request() {
         let mut h = HeaderMap::new();
         h.insert("save-data", "On".parse().unwrap());
         h.insert("sec-ch-viewport-width", "390".parse().unwrap());
         h.insert("sec-ch-dpr", "2.625".parse().unwrap());
-        let got = Hints::from_request(&h, Some("x=1&max=720"));
+        let got = Hints::from_request(&h, Some("x=1&max=720"), true);
         assert_eq!(got, hints(true, Some(390.0), Some(2.625), Some(720)));
         assert_eq!(got.needed_width(), Some(1023.75));
+        // Client Hints off: only Save-Data and ?max= are read.
+        let got = Hints::from_request(&h, Some("max=720"), false);
+        assert_eq!(got, hints(true, None, None, Some(720)));
 
         let mut bad = HeaderMap::new();
         bad.insert("save-data", "off".parse().unwrap());
         bad.insert("sec-ch-viewport-width", "-5".parse().unwrap());
         bad.insert("sec-ch-dpr", "NaN".parse().unwrap());
-        assert_eq!(Hints::from_request(&bad, Some("max=abc")), Hints::default());
+        assert_eq!(Hints::from_request(&bad, Some("max=abc"), true), Hints::default());
         assert_eq!(
-            Hints::from_request(&HeaderMap::new(), Some("max=0")),
+            Hints::from_request(&HeaderMap::new(), Some("max=0"), true),
             Hints::default()
         );
     }

@@ -103,6 +103,21 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
             let Some(v) = library.videos.get(&plan.id) else {
                 continue;
             };
+            let sizes: Vec<(u32, u32)> = v
+                .renditions
+                .iter()
+                .map(|r| (r.width.into(), r.height.into()))
+                .collect();
+            let t = seseragi::select::width_thresholds(&sizes);
+            println!(
+                "{}\tclient-hint width thresholds (device px): {}",
+                v.id,
+                if t.is_empty() {
+                    "none (one width)".to_string()
+                } else {
+                    t.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+                }
+            );
             for r in &v.renditions {
                 println!(
                     "{}/{}\t{}x{}\t{} fps\t{}\t{} segments\tavg {} kbit/s\tpeak {} kbit/s",

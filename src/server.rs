@@ -562,7 +562,8 @@ async fn master(
     let Some(v) = state.video(&id) else {
         return not_found();
     };
-    let hints = Hints::from_request(&headers, query.as_deref());
+    let ch = state.options.client_hints;
+    let hints = Hints::from_request(&headers, query.as_deref(), ch);
     let sizes: Vec<(u32, u32)> = v
         .renditions
         .iter()
@@ -570,8 +571,9 @@ async fn master(
         .collect();
     let asset = v.master_for(&select::select(&sizes, &hints));
     let mut h = base_headers(&asset.hash, SHORT);
-    h.insert(header::VARY, HeaderValue::from_static(select::VARY));
-    if state.options.client_hints {
+    let vary = if ch { select::VARY } else { select::VARY_NO_CH };
+    h.insert(header::VARY, HeaderValue::from_static(vary));
+    if ch {
         h.insert(
             HeaderName::from_static("accept-ch"),
             HeaderValue::from_static(select::ACCEPT_CH),
@@ -990,9 +992,14 @@ mod tests {
                 ..Options::default()
             },
         );
-        let (_, h, _) = call(&router(s), "GET", url, None).await;
+        let app = router(s);
+        let (_, h, _) = call(&app, "GET", url, None).await;
         assert!(h.get("accept-ch").is_none());
-        assert_eq!(h[header::VARY], select::VARY);
+        assert_eq!(h[header::VARY], "Save-Data");
+        // The hints are not read either: a small viewport still gets every rendition.
+        let vp = [("sec-ch-viewport-width", "100"), ("sec-ch-dpr", "1")];
+        let (_, _, b) = send(&app, "GET", url, &vp).await;
+        assert_eq!(listed(&b).len(), 4);
     }
 
     #[tokio::test]

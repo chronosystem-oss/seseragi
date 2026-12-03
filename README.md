@@ -119,8 +119,9 @@ master playlist that the device cannot use or asked not to get:
 - Rules select sizes, not files: every codec of a kept size stays (AV1 and H.264 alike)
 - Example: 390 CSS px at DPR 3 = 1170 px: 480p and the 720p renditions are listed, 1080p is not
 - Master playlists carry `Vary: Save-Data, Sec-CH-Viewport-Width, Sec-CH-DPR` and
-  `Accept-CH: Sec-CH-Viewport-Width, Sec-CH-DPR` (`client_hints = false` to drop the latter).
-  Media playlists and segments are the same for everyone and carry no `Vary`
+  `Accept-CH: Sec-CH-Viewport-Width, Sec-CH-DPR`. With `client_hints = false` the Client Hints are
+  not read at all, and master playlists carry `Vary: Save-Data` only. Media playlists and
+  segments are the same for everyone and carry no `Vary`
 - Browsers send Client Hints only after the page's own response asks for them (Chromium only;
   Safari and Firefox do not send them). Send `Accept-CH: Sec-CH-Viewport-Width, Sec-CH-DPR` with
   the HTML page; if the video is on another origin, also delegate them, e.g.
@@ -128,19 +129,81 @@ master playlist that the device cannot use or asked not to get:
 - The legacy `Viewport-Width` and `DPR` headers are not read: current browsers send them only when
   asked, and they would have to join `Vary` and every cache key
 
-A caching proxy must key master playlists on the same headers. nginx:
+### Caching master playlists in front of seseragi
+
+A caching proxy must key master playlists on what seseragi reads. Keyed on the raw Client Hints,
+every viewport width (hundreds of values) and DPR becomes its own cache entry. The playlist only
+changes where the device width, viewport width × DPR, crosses a width threshold: every distinct
+rendition width but the largest. `seseragi --check` prints them per video:
+
+```text
+hero	client-hint width thresholds (device px): 854, 1280
+```
+
+With renditions 1920, 1280 and 854 wide there are three answers: below 854, 854 to 1279, and 1280
+or more. A proxy can map the hints to one of those buckets, key on the bucket and send seseragi a
+representative value (its lower bound, and no DPR), so the key has a handful of values and the
+cached playlist is right for every request in the bucket. nginx cannot multiply, so this rounds
+the DPR up to 1, 2, 3 or 4 and matches the viewport width per DPR (rounding up can list one size
+more near a threshold, never one fewer):
 
 ```nginx
-location ~ ^/v/[^/]+/master\.m3u8$ {
-    proxy_pass http://127.0.0.1:8080;
-    proxy_cache video;
-    proxy_cache_key "$scheme$host$request_uri|$http_save_data|$http_sec_ch_viewport_width|$http_sec_ch_dpr";
+map $http_save_data $sesera_save_data {
+    default "";
+    "~*^\s*on\s*$" on;
 }
-location /v/ {
-    proxy_pass http://127.0.0.1:8080;
-    proxy_cache video;            # segments: one entry each, cached for a year
+map $http_sec_ch_dpr $sesera_dpr {
+    default 1;                              # absent or unreadable: DPR 1, as seseragi assumes
+    "~^(0(\.[0-9]*)?|1(\.0*)?)$" 1;
+    "~^(1\.[0-9]*|2(\.0*)?)$" 2;
+    "~^(2\.[0-9]*|3(\.0*)?)$" 3;
+    "~^[0-9]+(\.[0-9]*)?$" 4;
+}
+# viewport width x DPR against the thresholds 854 and 1280; regexes are tried in order
+map "$sesera_dpr:$http_sec_ch_viewport_width" $sesera_width {
+    default "";                             # no viewport width: no hint
+    "~^1:([0-9]{1,2}|[1-7][0-9]{2}|8[0-4][0-9]|85[0-3])$" 1;
+    "~^1:([0-9]{1,3}|1[0-1][0-9]{2}|12[0-6][0-9]|127[0-9])$" 854;
+    "~^1:[0-9]+$" 1280;
+    "~^2:([0-9]{1,2}|[1-3][0-9]{2}|4[0-1][0-9]|42[0-6])$" 1;
+    "~^2:([0-9]{1,2}|[1-5][0-9]{2}|6[0-2][0-9]|63[0-9])$" 854;
+    "~^2:[0-9]+$" 1280;
+    "~^3:([0-9]{1,2}|1[0-9]{2}|2[0-7][0-9]|28[0-4])$" 1;
+    "~^3:([0-9]{1,2}|[1-3][0-9]{2}|4[0-1][0-9]|42[0-6])$" 854;
+    "~^3:[0-9]+$" 1280;
+    "~^4:([0-9]{1,2}|1[0-9]{2}|20[0-9]|21[0-3])$" 1;
+    "~^4:([0-9]{1,2}|[1-2][0-9]{2}|30[0-9]|31[0-9])$" 854;
+    "~^4:[0-9]+$" 1280;
+}
+upstream seseragi {
+    server 127.0.0.1:8080;
+    keepalive 8;
+    keepalive_timeout 5s;                   # below seseragi's header_timeout_seconds
+}
+server {
+    # ...
+    location ~ ^/v/[^/]+/master\.m3u8$ {
+        proxy_pass http://seseragi;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Save-Data $sesera_save_data;
+        proxy_set_header Sec-CH-Viewport-Width $sesera_width;   # empty: not sent
+        proxy_set_header Sec-CH-DPR "";
+        proxy_cache video;
+        proxy_cache_key "$scheme$host$request_uri|$sesera_save_data|$sesera_width";
+        proxy_ignore_headers Vary;              # the key already holds what Vary names
+    }
+    location /v/ {
+        proxy_pass http://seseragi;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_cache video;                      # segments: one entry each, cached for a year
+    }
 }
 ```
+
+Different videos may have different thresholds; one map serves them all only if their rendition
+widths match. With `client_hints = false`, key on Save-Data alone.
 
 ## Memory
 
