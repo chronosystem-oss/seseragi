@@ -173,7 +173,7 @@ allocator.
 - On Linux with cgroup v2, `memory.pressure` (PSI `some avg10` ≥ 10%) or a new `high` event in
   `memory.events` lowers the effective limit by 10% (down to half), checked every 5 s; it recovers
   by 5% per calm minute. `seseragi_memory_effective_limit_bytes` and `seseragi_memory_pressure`
-  show it. Elsewhere this does nothing
+  show it. Without PSI (kernel `psi=0`) the `high` events alone are used. Elsewhere this does nothing
 - Allocators: the default build uses Rust's default, the system allocator (glibc `malloc` on
   Linux), and needs no C toolchain. Two alternatives can be chosen at build time:
 

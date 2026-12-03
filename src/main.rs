@@ -188,8 +188,12 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
 async fn monitor(state: Arc<AppState>) {
     let files = pressure::files(&memlimit::Probe::default());
     match &files {
-        Some(f) => tracing::info!(file = %f.pressure.display(), "watching memory pressure"),
-        None => tracing::debug!("no cgroup memory.pressure: pressure handling off"),
+        Some(f) => tracing::info!(
+            psi = f.pressure.exists(),
+            events = %f.events.display(),
+            "watching memory pressure"
+        ),
+        None => tracing::debug!("no cgroup memory.pressure or memory.events: pressure handling off"),
     }
     let mut control = pressure::Controller::default();
     let mut tick = tokio::time::interval(Duration::from_secs(5));

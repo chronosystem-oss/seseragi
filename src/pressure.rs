@@ -1,6 +1,7 @@
 //! Memory pressure on Linux (cgroup v2): `memory.pressure` (PSI) and the `high` counter in
 //! `memory.events`. Under pressure the effective limit drops in steps of 10% (down to half);
-//! once calm it recovers by 5% per minute. Without these files nothing happens.
+//! once calm it recovers by 5% per minute. Kernels without PSI (`psi=0`) still have
+//! `memory.events`, so that alone is enough. Without either file nothing happens.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,7 @@ pub struct Files {
     pub events: PathBuf,
 }
 
-/// The process's own cgroup v2 directory, if `memory.pressure` is there.
+/// The process's own cgroup v2 directory, if `memory.pressure` or `memory.events` is there.
 pub fn files(probe: &Probe) -> Option<Files> {
     let own = std::fs::read_to_string(&probe.proc_self_cgroup).ok()?;
     let path = own.lines().find_map(|l| l.strip_prefix("0::"))?;
@@ -29,12 +30,9 @@ pub fn files(probe: &Probe) -> Option<Files> {
         dir.push(part);
     }
     // In a container the path from the host may not exist; the mount root is our cgroup.
-    let dir = if dir.join("memory.pressure").exists() {
-        dir
-    } else {
-        probe.cgroup_root.clone()
-    };
-    dir.join("memory.pressure").exists().then(|| Files {
+    let has = |d: &Path| d.join("memory.pressure").exists() || d.join("memory.events").exists();
+    let dir = if has(&dir) { dir } else { probe.cgroup_root.clone() };
+    has(&dir).then(|| Files {
         pressure: dir.join("memory.pressure"),
         events: dir.join("memory.events"),
     })
@@ -42,7 +40,7 @@ pub fn files(probe: &Probe) -> Option<Files> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reading {
-    pub some_avg10: f64,
+    pub some_avg10: Option<f64>,
     pub high_events: Option<u64>,
 }
 
@@ -62,10 +60,11 @@ pub fn parse_events(text: &str) -> Option<u64> {
 
 pub fn read(files: &Files) -> Option<Reading> {
     let text = |p: &Path| std::fs::read_to_string(p).ok();
-    Some(Reading {
-        some_avg10: parse_pressure(&text(&files.pressure)?)?,
+    let r = Reading {
+        some_avg10: text(&files.pressure).as_deref().and_then(parse_pressure),
         high_events: text(&files.events).as_deref().and_then(parse_events),
-    })
+    };
+    (r.some_avg10.is_some() || r.high_events.is_some()).then_some(r)
 }
 
 /// Turns readings into a factor applied to the configured limit.
@@ -100,7 +99,7 @@ impl Controller {
         if r.high_events.is_some() {
             self.last_high = r.high_events;
         }
-        self.under_pressure = r.some_avg10 >= PSI_THRESHOLD || new_high;
+        self.under_pressure = r.some_avg10.is_some_and(|v| v >= PSI_THRESHOLD) || new_high;
         if self.under_pressure {
             self.calm = 0;
             self.factor = (self.factor - STEP_DOWN).max(FLOOR);
@@ -121,7 +120,7 @@ mod tests {
 
     fn r(avg10: f64, high: u64) -> Option<Reading> {
         Some(Reading {
-            some_avg10: avg10,
+            some_avg10: Some(avg10),
             high_events: Some(high),
         })
     }
@@ -186,10 +185,25 @@ mod tests {
         assert_eq!(
             read(&f),
             Some(Reading {
-                some_avg10: 0.0,
+                some_avg10: Some(0.0),
                 high_events: Some(2)
             })
         );
+        // Without PSI (psi=0) memory.events alone still counts.
+        std::fs::remove_file(cg.join("memory.pressure")).unwrap();
+        let f = files(&probe).unwrap();
+        assert_eq!(
+            read(&f),
+            Some(Reading {
+                some_avg10: None,
+                high_events: Some(2)
+            })
+        );
+        let mut c = Controller::default();
+        c.step(read(&f));
+        std::fs::write(cg.join("memory.events"), "low 0\nhigh 5\n").unwrap();
+        assert!((c.step(read(&f)) - 0.9).abs() < 1e-9);
+        assert!(c.under_pressure);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
