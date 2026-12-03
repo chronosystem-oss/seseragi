@@ -20,7 +20,14 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
+[features]
+# Alternative global allocators (they return freed memory to the OS more readily).
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
+mimalloc = { version = "0.1", optional = true, default-features = false }
+tikv-jemallocator = { version = "0.6", optional = true }
 anyhow = "1.0.105"
 arc-swap = "1.9.5"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }

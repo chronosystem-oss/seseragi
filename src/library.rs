@@ -58,7 +58,7 @@ pub struct Segment {
 }
 
 /// Which samples make up one segment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Recipe {
     video: Range<usize>,
     audio: Range<usize>,
@@ -87,7 +87,7 @@ impl std::fmt::Debug for LazyParts {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Rendition {
     pub name: String,
     pub codecs: String,
@@ -265,8 +265,20 @@ pub fn refresh(plan: &VideoPlan, residency: Residency, old: Option<(&Video, &Fin
             return Refresh::SameContent(fp);
         }
     }
+    // Renditions whose file is unchanged can keep their segments (shared bytes, no copy).
+    let reuse: Vec<Option<&Rendition>> = match old {
+        Some((v, old_fp)) if v.residency == residency && fp.segment_seconds == old_fp.segment_seconds => fp
+            .files
+            .iter()
+            .map(|f| {
+                let same = old_fp.files.iter().any(|o| o == f && f.2.is_some());
+                same.then(|| v.rendition(&f.0)).flatten()
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let started = std::time::Instant::now();
-    match load_video(plan, residency) {
+    match load_video_reusing(plan, residency, &reuse) {
         Ok(v) => {
             fp.content = hash_files(plan).unwrap_or_default();
             tracing::info!(
@@ -427,6 +439,16 @@ pub fn residency_for(plans: &[VideoPlan], limit: Option<u64>) -> Residency {
 }
 
 pub fn load_video(plan: &VideoPlan, residency: Residency) -> Result<Video, String> {
+    load_video_reusing(plan, residency, &[])
+}
+
+/// Like [`load_video`]; `reuse[i]`, if set, is the previous build of rendition `i` from the same
+/// file, taken over as is when its cut points are unchanged.
+pub fn load_video_reusing(
+    plan: &VideoPlan,
+    residency: Residency,
+    reuse: &[Option<&Rendition>],
+) -> Result<Video, String> {
     // Parse renditions in parallel; only `moov` is read here.
     type Opened = Result<(Source, Arc<dyn ReadAt>), String>;
     let sources: Vec<Opened> = std::thread::scope(|s| {
@@ -449,7 +471,7 @@ pub fn load_video(plan: &VideoPlan, residency: Residency) -> Result<Video, Strin
     });
     let sources = sources.into_iter().collect::<Result<Vec<_>, _>>()?;
     let names: Vec<&str> = plan.renditions.iter().map(|(n, _)| n.as_str()).collect();
-    build_video(&plan.id, plan.segment_seconds, &names, sources, residency)
+    build_video_reusing(&plan.id, plan.segment_seconds, &names, sources, residency, reuse)
 }
 
 pub fn build_video(
@@ -458,6 +480,17 @@ pub fn build_video(
     names: &[&str],
     sources: Vec<(Source, Arc<dyn ReadAt>)>,
     residency: Residency,
+) -> Result<Video, String> {
+    build_video_reusing(id, target, names, sources, residency, &[])
+}
+
+fn build_video_reusing(
+    id: &str,
+    target: f64,
+    names: &[&str],
+    sources: Vec<(Source, Arc<dyn ReadAt>)>,
+    residency: Residency,
+    reuse: &[Option<&Rendition>],
 ) -> Result<Video, String> {
     let with_audio = sources.iter().filter(|s| s.0.audio.is_some()).count();
     if with_audio != 0 && with_audio != sources.len() {
@@ -471,8 +504,10 @@ pub fn build_video(
             .into_iter()
             .zip(names)
             .zip(&cuts.0)
-            .map(|(((src, reader), name), starts)| {
-                s.spawn(move || build_rendition(name, src, reader, starts, residency))
+            .enumerate()
+            .map(|(i, (((src, reader), name), starts))| {
+                let old = reuse.get(i).copied().flatten();
+                s.spawn(move || build_rendition(name, src, reader, starts, residency, old))
             })
             .collect();
         handles
@@ -521,6 +556,7 @@ fn build_rendition(
     reader: Arc<dyn ReadAt>,
     starts: &[usize],
     residency: Residency,
+    old: Option<&Rendition>,
 ) -> Result<Rendition, String> {
     let v = &src.video;
     let total = v.duration_seconds();
@@ -559,6 +595,12 @@ fn build_rendition(
         });
     }
 
+    if let Some(old) = old
+        && old.name == name
+        && old.parts.recipes == recipes
+    {
+        return Ok(old.clone());
+    }
     let frame_rate = (v.samples.len() as f64 / total.max(1e-3) * 1000.0).round() / 1000.0;
     let mut codecs = src.video_info.codecs.clone();
     if let Some((_, a)) = &src.audio {

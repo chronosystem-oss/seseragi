@@ -12,6 +12,14 @@ use seseragi::server::{AppState, Limits, Options};
 use seseragi::{memlimit, pressure, reload, rss};
 use tokio::sync::Notify;
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 const USAGE: &str = "usage: seseragi [--check] [--memory-limit <size|auto|off>] <config.toml>
 
   --check                 load and validate every video, print a summary and exit

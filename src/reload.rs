@@ -289,6 +289,11 @@ mod tests {
         let after = hashes(&state);
         assert_eq!(after[0], before[0]);
         assert_ne!(after[1], before[1]);
+        // The unchanged rendition shares its bytes with the previous build: no second copy.
+        let new_video = state.library().videos["v"].clone();
+        let ptr = |v: &crate::library::Video| v.renditions[0].segments[0].data.as_ref().unwrap().as_ptr();
+        assert_eq!(ptr(&new_video), ptr(&old_video));
+        drop(new_video);
         // The request that held the old video can still finish; the kept copy has no bytes.
         assert!(old_video.renditions[1].segments[0].data.is_some());
         drop(old_video);
