@@ -1,0 +1,39 @@
+[package]
+name = "seseragi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Adaptive HLS (CMAF) from pre-encoded MP4 renditions held in memory; no transcoding"
+repository = ""   # set at publication
+readme = "README.md"
+keywords = ["hls", "cmaf", "fmp4", "video", "streaming"]
+categories = ["multimedia::video", "web-programming::http-server"]
+publish = false
+
+[[bin]]
+name = "seseragi"
+path = "src/main.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
+bytes = "1.12.2"
+m3u8-rs = "6.0.1"
+mp4-atom = "0.17.1"
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tokio = { version = "1.54.1", features = ["rt", "macros"] }
