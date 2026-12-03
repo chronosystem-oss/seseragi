@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use seseragi::config::Config;
+use seseragi::config::{AdminListen, Config};
 use seseragi::library::{self, Library, Residency};
 use seseragi::net::LimitedListener;
 use seseragi::server::{AppState, Limits, Options};
@@ -19,6 +19,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Open connections on the admin listener (health checks and scrapers).
+const ADMIN_CONNECTIONS: usize = 16;
 
 const USAGE: &str = "usage: seseragi [--check] [--memory-limit <size|auto|off>] <config.toml>
 
@@ -170,14 +173,37 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
             let every = Duration::from_secs_f64(config.watch_interval_seconds);
             tokio::spawn(reload::watch(config_path, every, trigger));
         }
-        let listener = LimitedListener::new(
-            tcp,
-            config.max_connections,
-            Duration::from_secs_f64(config.idle_timeout_seconds),
-        );
-        let app = seseragi::server::router_with_limits(state, limits);
+        let idle = Duration::from_secs_f64(config.idle_timeout_seconds);
         let header_timeout = Duration::from_secs_f64(config.header_timeout_seconds);
-        seseragi::net::serve(listener, app, header_timeout, shutdown()).await;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+            let _ = rx.wait_for(|s| *s).await;
+        };
+        let admin = match config.admin_listen {
+            AdminListen::At(addr) => {
+                let tcp = tokio::net::TcpListener::bind(addr).await?;
+                tracing::info!(addr = %tcp.local_addr()?, metrics = config.metrics, "admin listening (/healthz, /metrics)");
+                let listener = LimitedListener::new(tcp, ADMIN_CONNECTIONS, idle);
+                let app = seseragi::server::admin_router(state.clone());
+                Some(tokio::spawn(seseragi::net::serve(
+                    listener,
+                    app,
+                    header_timeout,
+                    until_stopped(stopped.clone()),
+                )))
+            }
+            AdminListen::Off => None,
+        };
+        let listener = LimitedListener::new(tcp, config.max_connections, idle);
+        let app = seseragi::server::router_with_limits(state, limits);
+        tokio::spawn(async move {
+            shutdown().await;
+            let _ = stop.send(true);
+        });
+        seseragi::net::serve(listener, app, header_timeout, until_stopped(stopped)).await;
+        if let Some(admin) = admin {
+            let _ = admin.await;
+        }
         Ok(ExitCode::SUCCESS)
     })
 }

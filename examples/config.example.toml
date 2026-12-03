@@ -2,6 +2,8 @@
 
 # Address to listen on. Put a reverse proxy (TLS, caching) in front for public use.
 listen = "127.0.0.1:8080"
+# /healthz and /metrics, apart from the media ("off" to turn both off). Keep it internal.
+admin_listen = "127.0.0.1:4141"
 
 # Base directory for relative rendition paths. Default: the directory of this file.
 media_dir = "/srv/videos"
@@ -16,7 +18,7 @@ watch_interval_seconds = 2
 # Old hashed URLs keep working this long after a replacement.
 keep_replaced_seconds = 600
 
-# Send Accept-CH with master playlists; serve /metrics.
+# Send Accept-CH with master playlists; serve /metrics on admin_listen.
 client_hints = true
 metrics = true
 

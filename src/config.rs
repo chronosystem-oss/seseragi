@@ -11,6 +11,9 @@ use serde::Deserialize;
 pub struct Config {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
+    /// Where `/healthz` and `/metrics` are served, apart from the media: an address, or `"off"`.
+    #[serde(default = "default_admin_listen")]
+    pub admin_listen: AdminListen,
     /// Base for relative rendition paths. Default: the directory of the config file.
     pub media_dir: Option<PathBuf>,
     /// Memory limit: a size, `auto` (default) or `off`. `SESERAGI_MEMORY_LIMIT` and
@@ -20,7 +23,7 @@ pub struct Config {
     /// Send `Accept-CH` with master playlists.
     #[serde(default = "yes")]
     pub client_hints: bool,
-    /// Serve `/metrics`.
+    /// Serve `/metrics` on the admin listener.
     #[serde(default = "yes")]
     pub metrics: bool,
     /// Poll the config and rendition files and reload when they change.
@@ -45,6 +48,27 @@ pub struct Config {
     pub keep_replaced_seconds: f64,
     #[serde(default, rename = "video")]
     pub videos: Vec<VideoConfig>,
+}
+
+/// The admin listener's address, or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminListen {
+    Off,
+    At(SocketAddr),
+}
+
+impl<'de> Deserialize<'de> for AdminListen {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s.trim().eq_ignore_ascii_case("off") {
+            return Ok(AdminListen::Off);
+        }
+        s.trim().parse().map(AdminListen::At).map_err(|_| {
+            serde::de::Error::custom(format!(
+                "admin_listen {s:?}: an address such as \"127.0.0.1:4141\", or \"off\""
+            ))
+        })
+    }
 }
 
 /// A byte count: an integer, or a string such as `"512MiB"`, `"1.5GB"`, `"800k"`.
@@ -112,6 +136,10 @@ pub struct VideoConfig {
 
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8080))
+}
+
+fn default_admin_listen() -> AdminListen {
+    AdminListen::At(SocketAddr::from(([127, 0, 0, 1], 4141)))
 }
 
 fn default_segment_seconds() -> f64 {
@@ -211,6 +239,10 @@ impl Config {
             0.0..=604800.0,
         )?;
         anyhow::ensure!(self.max_connections >= 1, "max_connections must be at least 1");
+        anyhow::ensure!(
+            self.admin_listen != AdminListen::At(self.listen),
+            "admin_listen must differ from listen"
+        );
         anyhow::ensure!(
             self.max_concurrent_requests >= 1,
             "max_concurrent_requests must be at least 1"
@@ -351,6 +383,13 @@ mod tests {
         assert_eq!(c.memory_limit, Some(crate::memlimit::Setting::Bytes(100_000_000)));
         assert!(c.watch && !c.client_hints && c.metrics);
         assert_eq!(c.max_connections, 1024);
+        assert_eq!(c.admin_listen, default_admin_listen());
+        let c: Config = toml::from_str("admin_listen = \"off\"").unwrap();
+        assert_eq!(c.admin_listen, AdminListen::Off);
+        let c: Config = toml::from_str("admin_listen = \"[::1]:9000\"").unwrap();
+        assert_eq!(c.admin_listen, AdminListen::At("[::1]:9000".parse().unwrap()));
+        assert!(toml::from_str::<Config>("admin_listen = \"nope\"").is_err());
+        assert!(plan("listen = \"127.0.0.1:4141\"").is_err());
         let c: Config = toml::from_str("memory_limit = 4096").unwrap();
         assert_eq!(c.memory_limit, Some(crate::memlimit::Setting::Bytes(4096)));
         for (text, n) in [

@@ -91,8 +91,6 @@ seseragi --memory-limit 800M config.toml
 | `/v/{id}/{rendition}/media.m3u8` | VOD media playlist (EXT-X-MAP, ENDLIST) | `public, max-age=60` |
 | `/v/{id}/{rendition}/init.{hash}.mp4` | CMAF init segment | `public, max-age=31536000, immutable` |
 | `/v/{id}/{rendition}/{n}.{hash}.m4s` | CMAF media segment | `public, max-age=31536000, immutable` |
-| `/healthz` | `ok`, or 503 `degraded: <reasons>` | `no-store` |
-| `/metrics` | Prometheus text format (`metrics = false` to turn off) | `no-store` |
 
 - `{hash}` is derived from the content, so replaced media gets new URLs
 - `{id}` and `{rendition}` are only looked up among configured names; no URL part is ever used to
@@ -102,7 +100,8 @@ seseragi --memory-limit 800M config.toml
   out of range) and send `Accept-Ranges: bytes`. A request with several ranges gets the whole body
 - Responses carry `Access-Control-Allow-Origin: *` so players on other origins can fetch them
 
-Put only `/v/` behind the public proxy; keep `/metrics` and `/healthz` internal.
+`listen` serves only these. `/healthz` and `/metrics` are on a separate admin listener (below),
+so the media listener can face a proxy, or the internet, without exposing them.
 
 ## Fitting the device
 
@@ -225,10 +224,18 @@ so a file being copied is not read half-written), rebuilds the library in the ba
   `/healthz` report `degraded` until a reload succeeds
 - Replace files by renaming a finished file into place (`mv`), not by writing over them: the old
   file stays readable through the open descriptor
-- `memory_limit` is re-read on reload; `listen`, connection limits, `client_hints`, `metrics` and
-  `keep_replaced_seconds` need a restart
+- `memory_limit` is re-read on reload; `listen`, `admin_listen`, connection limits, timeouts,
+  `client_hints`, `metrics` and `keep_replaced_seconds` need a restart
 
 ## Health and metrics
+
+Served on `admin_listen` (default `127.0.0.1:4141`), never on `listen`. `admin_listen = "off"`
+turns both off; `metrics = false` turns off `/metrics` only. Both answer with `Cache-Control: no-store`.
+
+```sh
+curl http://127.0.0.1:4141/healthz
+curl http://127.0.0.1:4141/metrics
+```
 
 `/healthz` answers 200 `ok`, or 503 `degraded: …` when no video is loaded, the last reload failed,
 or the resident set has been above 95% of the effective limit for three checks in a row (15 s).

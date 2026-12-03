@@ -35,7 +35,7 @@ const SHORT: &str = "public, max-age=60";
 pub struct Options {
     /// Send `Accept-CH` with master playlists.
     pub client_hints: bool,
-    /// Serve `/metrics`.
+    /// Serve `/metrics` (on the admin router).
     pub metrics: bool,
     /// The memory limit at startup and where it came from.
     pub memory: Resolved,
@@ -436,17 +436,23 @@ pub struct Limits {
     pub request_timeout: Duration,
 }
 
+/// The media: playlists and segments. Nothing else is served here.
 pub fn router(state: Arc<AppState>) -> Router {
-    let mut r = Router::new()
-        .route("/healthz", get(healthz))
+    Router::new()
         .route("/v/{id}/master.m3u8", get(master))
-        .route("/v/{id}/{rendition}/{file}", get(rendition_file));
+        .route("/v/{id}/{rendition}/{file}", get(rendition_file))
+        .fallback(|| async { not_found() })
+        .layer(middleware::from_fn_with_state(state.clone(), count))
+        .with_state(state)
+}
+
+/// `/healthz` and `/metrics` (unless turned off), for the admin listener only.
+pub fn admin_router(state: Arc<AppState>) -> Router {
+    let mut r = Router::new().route("/healthz", get(healthz));
     if state.options.metrics {
         r = r.route("/metrics", get(metrics));
     }
-    r.fallback(|| async { not_found() })
-        .layer(middleware::from_fn_with_state(state.clone(), count))
-        .with_state(state)
+    r.fallback(|| async { not_found() }).with_state(state)
 }
 
 /// [`router`] with a request timeout and a cap on requests handled at once.
@@ -881,8 +887,30 @@ mod tests {
         assert!(b.is_empty());
         assert_eq!(h[header::CACHE_CONTROL], IMMUTABLE);
 
-        let (s, _, b) = call(&app, "GET", "/healthz", None).await;
+        let (s, _, b) = call(&admin_router(state.clone()), "GET", "/healthz", None).await;
         assert_eq!((s, &b[..]), (StatusCode::OK, &b"ok\n"[..]));
+    }
+
+    #[tokio::test]
+    async fn health_and_metrics_are_not_on_the_media_router() {
+        let (app, state) = app();
+        for uri in ["/healthz", "/metrics"] {
+            assert_eq!(
+                call(&app, "GET", uri, None).await.0,
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+            assert_eq!(
+                call(&admin_router(state.clone()), "GET", uri, None).await.0,
+                StatusCode::OK,
+                "{uri}"
+            );
+        }
+        let admin = admin_router(state);
+        assert_eq!(
+            call(&admin, "GET", "/v/demo/master.m3u8", None).await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
@@ -1125,7 +1153,7 @@ mod tests {
         let (seg, data) = seg_url(&state, "aligned-180-h264", 0);
         call(&app, "GET", &seg, None).await;
         call(&app, "HEAD", &seg, None).await;
-        let (s, h, b) = call(&app, "GET", "/metrics", None).await;
+        let (s, h, b) = call(&admin_router(state.clone()), "GET", "/metrics", None).await;
         assert_eq!(s, StatusCode::OK);
         assert!(
             h[header::CONTENT_TYPE]
@@ -1151,7 +1179,7 @@ mod tests {
                 ..Options::default()
             },
         );
-        let (s, _, _) = call(&router(off), "GET", "/metrics", None).await;
+        let (s, _, _) = call(&admin_router(off), "GET", "/metrics", None).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
     }
 
@@ -1281,7 +1309,7 @@ mod tests {
                 ..Options::default()
             },
         );
-        let app = router(state.clone());
+        let app = admin_router(state.clone());
         assert_eq!(call(&app, "GET", "/healthz", None).await.0, StatusCode::OK);
 
         // Over 95% of the limit: degraded only after OVER_LIMIT_CHECKS checks in a row.
