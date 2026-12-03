@@ -13,9 +13,10 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Base for relative rendition paths. Default: the directory of the config file.
     pub media_dir: Option<PathBuf>,
-    /// Bytes of media to hold. Unset: every segment is built at load and kept.
+    /// Memory limit: a size, `auto` (default) or `off`. `SESERAGI_MEMORY_LIMIT` and
+    /// `--memory-limit` override it.
     #[serde(default)]
-    pub memory_limit: Option<ByteSize>,
+    pub memory_limit: Option<crate::memlimit::Setting>,
     /// Send `Accept-CH` with master playlists.
     #[serde(default = "yes")]
     pub client_hints: bool,
@@ -334,11 +335,11 @@ mod tests {
     fn options_and_sizes() {
         let c: Config =
             toml::from_str("memory_limit = \"100MB\"\nwatch = true\nclient_hints = false").unwrap();
-        assert_eq!(c.memory_limit, Some(ByteSize(100_000_000)));
+        assert_eq!(c.memory_limit, Some(crate::memlimit::Setting::Bytes(100_000_000)));
         assert!(c.watch && !c.client_hints && c.metrics);
         assert_eq!(c.max_connections, 1024);
         let c: Config = toml::from_str("memory_limit = 4096").unwrap();
-        assert_eq!(c.memory_limit, Some(ByteSize(4096)));
+        assert_eq!(c.memory_limit, Some(crate::memlimit::Setting::Bytes(4096)));
         for (text, n) in [
             ("512MiB", 512 << 20),
             ("1.5 GB", 1_500_000_000),

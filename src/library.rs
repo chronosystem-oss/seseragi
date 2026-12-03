@@ -48,7 +48,7 @@ pub enum Residency {
     Lazy,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Segment {
     pub hash: String,
     pub len: usize,
@@ -64,13 +64,14 @@ struct Recipe {
     audio: Range<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Samples {
     track_id: u32,
     samples: Vec<Sample>,
 }
 
-/// What a lazy rendition needs to rebuild a segment.
+/// What it takes to rebuild a segment from the open source file.
+#[derive(Clone)]
 struct LazyParts {
     reader: Arc<dyn ReadAt>,
     video: Samples,
@@ -98,14 +99,15 @@ pub struct Rendition {
     pub init: Asset,
     pub segments: Vec<Segment>,
     pub media: Asset,
-    lazy: Option<LazyParts>,
+    parts: LazyParts,
 }
 
 impl Rendition {
     /// Rebuilds segment `n` from the source file and checks it against the hash from load time.
     pub fn build_segment(&self, n: usize) -> Result<Bytes, String> {
-        let (Some(lazy), Some(seg)) = (&self.lazy, self.segments.get(n)) else {
-            return Err(format!("{}: segment {n} cannot be rebuilt", self.name));
+        let lazy = &self.parts;
+        let Some(seg) = self.segments.get(n) else {
+            return Err(format!("{}: no segment {n}", self.name));
         };
         let bytes = segment_bytes(
             lazy.reader.as_ref(),
@@ -136,6 +138,17 @@ impl Rendition {
                 .sum::<usize>()
     }
 
+    /// (playlist, init, segment) bytes held in memory.
+    pub fn resident_by_kind(&self) -> (usize, usize, usize) {
+        let segs = self
+            .segments
+            .iter()
+            .filter_map(|s| s.data.as_ref())
+            .map(Bytes::len)
+            .sum();
+        (self.media.data.len(), self.init.data.len(), segs)
+    }
+
     /// Total size of all segments, built or not.
     pub fn segment_bytes(&self) -> usize {
         self.segments.iter().map(|s| s.len).sum()
@@ -145,14 +158,17 @@ impl Rendition {
 /// File size and modification time, if the file can be read.
 pub type FileStamp = Option<(u64, SystemTime)>;
 
-/// Size and modification time of every input, to tell whether a video needs rebuilding.
+/// Size and modification time of every input, and a hash of its content once loaded: to tell
+/// whether a video needs rebuilding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fingerprint {
     segment_seconds: u64,
     files: Vec<(String, PathBuf, FileStamp)>,
+    content: Vec<String>,
 }
 
 impl Fingerprint {
+    /// Stamps only; `content` is filled in after a load.
     pub fn of(plan: &VideoPlan) -> Self {
         Self {
             segment_seconds: plan.segment_seconds.to_bits(),
@@ -166,11 +182,105 @@ impl Fingerprint {
                     (name.clone(), path.clone(), meta)
                 })
                 .collect(),
+            content: Vec::new(),
         }
     }
 
     pub fn total_len(&self) -> u64 {
         self.files.iter().filter_map(|f| f.2.map(|m| m.0)).sum()
+    }
+
+    fn same_stamps(&self, other: &Fingerprint) -> bool {
+        self.segment_seconds == other.segment_seconds && self.files == other.files
+    }
+
+    /// Same names, paths, segment length and file sizes (contents may still differ).
+    fn same_shape(&self, other: &Fingerprint) -> bool {
+        self.segment_seconds == other.segment_seconds
+            && self.files.len() == other.files.len()
+            && self
+                .files
+                .iter()
+                .zip(&other.files)
+                .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2.map(|m| m.0) == b.2.map(|m| m.0))
+    }
+}
+
+/// SHA-256 of each rendition file, read in parallel in 1 MiB steps (no whole-file buffer).
+pub fn hash_files(plan: &VideoPlan) -> Result<Vec<String>, String> {
+    std::thread::scope(|s| {
+        let handles: Vec<_> = plan
+            .renditions
+            .iter()
+            .map(|(_, path)| {
+                s.spawn(move || {
+                    use std::io::Read;
+                    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+                    let mut f = std::fs::File::open(path).map_err(err)?;
+                    let mut h = Sha256::new();
+                    let mut buf = vec![0u8; 1 << 20];
+                    loop {
+                        let n = f.read(&mut buf).map_err(err)?;
+                        if n == 0 {
+                            break;
+                        }
+                        h.update(&buf[..n]);
+                    }
+                    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("hasher panicked".into())))
+            .collect()
+    })
+}
+
+/// What [`refresh`] decided for one video.
+#[derive(Debug)]
+pub enum Refresh {
+    /// Sizes and modification times as before.
+    Unchanged,
+    /// Stamps changed but the bytes did not (a `touch`, a copy of the same file).
+    SameContent(Fingerprint),
+    Built(Box<Video>, Fingerprint),
+    Failed(String),
+}
+
+/// Rebuilds one video unless its inputs are unchanged since `old`.
+pub fn refresh(plan: &VideoPlan, residency: Residency, old: Option<(&Video, &Fingerprint)>) -> Refresh {
+    let mut fp = Fingerprint::of(plan);
+    if let Some((v, old_fp)) = old
+        && v.residency == residency
+    {
+        if fp.same_stamps(old_fp) {
+            return Refresh::Unchanged;
+        }
+        if fp.same_shape(old_fp)
+            && let Ok(content) = hash_files(plan)
+            && content == old_fp.content
+        {
+            fp.content = content;
+            return Refresh::SameContent(fp);
+        }
+    }
+    let started = std::time::Instant::now();
+    match load_video(plan, residency) {
+        Ok(v) => {
+            fp.content = hash_files(plan).unwrap_or_default();
+            tracing::info!(
+                id = %v.id,
+                renditions = v.renditions.len(),
+                segments = v.renditions[0].segments.len(),
+                mib = v.segment_bytes() as f64 / 1048576.0,
+                resident_mib = v.resident_bytes() as f64 / 1048576.0,
+                ms = started.elapsed().as_millis() as u64,
+                "video loaded"
+            );
+            Refresh::Built(Box::new(v), fp)
+        }
+        Err(e) => Refresh::Failed(e),
     }
 }
 
@@ -181,7 +291,6 @@ pub struct Video {
     /// Master playlist listing every rendition.
     pub master: Asset,
     pub residency: Residency,
-    pub fingerprint: Option<Fingerprint>,
 }
 
 impl Video {
@@ -209,11 +318,57 @@ impl Video {
     pub fn segment_bytes(&self) -> usize {
         self.renditions.iter().map(Rendition::segment_bytes).sum()
     }
+
+    /// (playlist, init, segment) bytes held in memory.
+    pub fn resident_by_kind(&self) -> (usize, usize, usize) {
+        self.renditions
+            .iter()
+            .map(Rendition::resident_by_kind)
+            .fold((self.master.data.len(), 0, 0), |a, b| {
+                (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+            })
+    }
+
+    /// The same video without segment bytes: kept after a replacement so that old URLs still
+    /// work, rebuilt on request from the old (still open) file.
+    pub fn light(&self) -> Video {
+        let renditions = self
+            .renditions
+            .iter()
+            .map(|r| Rendition {
+                name: r.name.clone(),
+                codecs: r.codecs.clone(),
+                width: r.width,
+                height: r.height,
+                frame_rate: r.frame_rate,
+                bandwidth: r.bandwidth,
+                average_bandwidth: r.average_bandwidth,
+                init: r.init.clone(),
+                segments: r
+                    .segments
+                    .iter()
+                    .map(|s| Segment {
+                        data: None,
+                        ..s.clone()
+                    })
+                    .collect(),
+                media: r.media.clone(),
+                parts: r.parts.clone(),
+            })
+            .collect();
+        Video {
+            id: self.id.clone(),
+            master: self.master.clone(),
+            residency: Residency::Lazy,
+            renditions,
+        }
+    }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Library {
     pub videos: HashMap<String, Arc<Video>>,
+    pub fingerprints: HashMap<String, Fingerprint>,
 }
 
 /// What a load did, for logs and metrics.
@@ -226,51 +381,25 @@ pub struct LoadReport {
 }
 
 impl Library {
-    /// Loads every planned video. A video whose inputs are unchanged since `previous` is reused;
-    /// one that fails keeps its version from `previous`, or is skipped. Reasons are logged.
-    pub fn load(plans: &[VideoPlan], residency: Residency, previous: Option<&Library>) -> (Self, LoadReport) {
-        let mut videos = HashMap::new();
+    /// Loads every planned video; a video that fails is skipped and the reason logged.
+    pub fn load(plans: &[VideoPlan], residency: Residency) -> (Self, LoadReport) {
+        let mut lib = Library::default();
         let mut report = LoadReport::default();
         for plan in plans {
-            let fingerprint = Fingerprint::of(plan);
-            let old = previous.and_then(|p| p.videos.get(&plan.id));
-            if let Some(old) = old
-                && old.residency == residency
-                && old.fingerprint.as_ref() == Some(&fingerprint)
-            {
-                videos.insert(plan.id.clone(), old.clone());
-                report.reused += 1;
-                continue;
-            }
-            let started = std::time::Instant::now();
-            match load_video(plan, residency) {
-                Ok(mut v) => {
-                    tracing::info!(
-                        id = %v.id,
-                        renditions = v.renditions.len(),
-                        segments = v.renditions[0].segments.len(),
-                        mib = v.segment_bytes() as f64 / 1048576.0,
-                        resident_mib = v.resident_bytes() as f64 / 1048576.0,
-                        ms = started.elapsed().as_millis() as u64,
-                        "video loaded"
-                    );
-                    v.fingerprint = Some(fingerprint);
-                    videos.insert(v.id.clone(), Arc::new(v));
+            match refresh(plan, residency, None) {
+                Refresh::Built(v, fp) => {
+                    lib.videos.insert(plan.id.clone(), Arc::new(*v));
+                    lib.fingerprints.insert(plan.id.clone(), fp);
                     report.built += 1;
                 }
-                Err(e) => {
-                    match old {
-                        Some(old) => {
-                            tracing::error!(id = %plan.id, "video not rebuilt, keeping the previous version: {e}");
-                            videos.insert(plan.id.clone(), old.clone());
-                        }
-                        None => tracing::error!(id = %plan.id, "video skipped: {e}"),
-                    }
+                Refresh::Failed(e) => {
+                    tracing::error!(id = %plan.id, "video skipped: {e}");
                     report.failed.push((plan.id.clone(), e));
                 }
+                Refresh::Unchanged | Refresh::SameContent(_) => unreachable!("no previous version"),
             }
         }
-        (Self { videos }, report)
+        (lib, report)
     }
 
     pub fn resident_bytes(&self) -> usize {
@@ -278,11 +407,21 @@ impl Library {
     }
 }
 
-/// Prebuilt unless the rendition files add up to more than `limit` (segments are about as large).
+/// Share of the memory limit given to media; the rest is headroom for request buffers, sample
+/// tables and the allocator, so that the process as a whole stays under the limit.
+pub fn media_budget(limit: u64) -> u64 {
+    limit / 5 * 4
+}
+
+/// Segments of a lazy video that start before this stay resident, so playback starts at once.
+pub const PINNED_SECONDS: f64 = 8.0;
+
+/// Prebuilt unless the rendition files add up to more than the media budget of `limit`
+/// (segments are about as large as the files).
 pub fn residency_for(plans: &[VideoPlan], limit: Option<u64>) -> Residency {
     let total: u64 = plans.iter().map(|p| Fingerprint::of(p).total_len()).sum();
     match limit {
-        Some(l) if total > l => Residency::Lazy,
+        Some(l) if total > media_budget(l) => Residency::Lazy,
         _ => Residency::Prebuilt,
     }
 }
@@ -350,7 +489,6 @@ pub fn build_video(
         renditions,
         master,
         residency,
-        fingerprint: None,
     })
 }
 
@@ -439,14 +577,17 @@ fn build_rendition(
     });
 
     let mut segments = Vec::with_capacity(recipes.len());
+    let mut start_time = 0.0;
     for (k, recipe) in recipes.iter().enumerate() {
+        let keep = residency == Residency::Prebuilt || start_time < PINNED_SECONDS;
+        start_time += durations[k];
         let bytes = segment_bytes(reader.as_ref(), &video, audio.as_ref(), recipe, k)
             .map_err(|e| format!("{name}: segment {k}: {e}"))?;
         segments.push(Segment {
             hash: content_hash(&bytes),
             len: bytes.len(),
             duration: durations[k],
-            data: (residency == Residency::Prebuilt).then_some(bytes),
+            data: keep.then_some(bytes),
         });
     }
 
@@ -458,12 +599,12 @@ fn build_rendition(
         .ceil() as u64;
     let average_bandwidth = (segments.iter().map(bits).sum::<f64>() / total.max(1e-3)).ceil() as u64;
     let media = Asset::new(media_playlist(&init, &segments));
-    let lazy = (residency == Residency::Lazy).then(|| LazyParts {
+    let parts = LazyParts {
         reader,
         video,
         audio,
         recipes,
-    });
+    };
     Ok(Rendition {
         name: name.to_string(),
         codecs,
@@ -475,7 +616,7 @@ fn build_rendition(
         init,
         segments,
         media,
-        lazy,
+        parts,
     })
 }
 
@@ -620,14 +761,24 @@ pub(crate) mod tests {
         let lazy = video_with("d", &files, 2.0, Residency::Lazy).unwrap();
         assert_eq!(pre.master.hash, lazy.master.hash);
         for (p, l) in pre.renditions.iter().zip(&lazy.renditions) {
-            assert!(l.segments.iter().all(|s| s.data.is_none()));
-            assert!(l.resident_bytes() < p.resident_bytes());
+            // An 8 s video lies entirely within PINNED_SECONDS: all of it stays resident.
+            assert!(l.segments.iter().all(|s| s.data.is_some()));
             assert_eq!(p.media.hash, l.media.hash);
             for (n, s) in p.segments.iter().enumerate() {
                 assert_eq!(&l.build_segment(n).unwrap(), s.data.as_ref().unwrap());
             }
         }
-        assert!(pre.renditions[0].build_segment(0).is_err());
+        assert!(pre.renditions[0].build_segment(9).is_err());
+        let light = pre.light();
+        assert!(
+            light
+                .renditions
+                .iter()
+                .all(|r| r.segments.iter().all(|s| s.data.is_none()))
+        );
+        let rebuilt = light.renditions[0].build_segment(2).unwrap();
+        assert_eq!(&rebuilt, pre.renditions[0].segments[2].data.as_ref().unwrap());
+        assert_eq!(light.master.hash, pre.master.hash);
     }
 
     #[test]
@@ -641,7 +792,7 @@ pub(crate) mod tests {
         // Built from the original bytes, then read as if the file were edited in place.
         let mut v = build_video("d", 2.0, &["r"], vec![(src, Arc::new(data))], Residency::Lazy).unwrap();
         let r = &mut v.renditions[0];
-        r.lazy.as_mut().unwrap().reader = reader;
+        r.parts.reader = reader;
         let n = r.segments.len() - 1;
         let e = r.build_segment(n).unwrap_err();
         assert!(e.contains("changed"), "{e}");

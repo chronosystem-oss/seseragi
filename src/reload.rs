@@ -11,37 +11,83 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::config::Config;
-use crate::library::{self, Library, LoadReport};
+use crate::library::{self, LoadReport, Refresh};
+use crate::memlimit;
 use crate::server::AppState;
 
-/// Re-reads the config and rebuilds what changed. Blocking: run it off the async workers.
+/// Re-reads the config and rebuilds what changed, one video at a time: each rebuilt video is
+/// swapped in as soon as it is ready, and the version it replaces drops its segment bytes, so
+/// memory peaks at the library plus one video. Blocking: run it off the async workers.
 pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String> {
-    let result = Config::from_file(config_path).map_err(|e| format!("config: {e:#}"));
-    let (config, plans) = match result {
-        Ok(c) => c,
-        Err(e) => {
-            state.metrics.reload_failure.fetch_add(1, Relaxed);
-            tracing::error!("reload failed, still serving the previous library: {e}");
-            return Err(e);
-        }
+    let fail = |e: String| {
+        state.metrics.reload_failure.fetch_add(1, Relaxed);
+        state.last_reload_ok.store(false, Relaxed);
+        tracing::error!("reload failed, still serving the previous library: {e}");
+        Err(e)
     };
-    if config.memory_limit.map(|b| b.0) != state.options.memory_limit
-        || config.client_hints != state.options.client_hints
+    let (config, plans) = match Config::from_file(config_path) {
+        Ok(c) => c,
+        Err(e) => return fail(format!("config: {e:#}")),
+    };
+    if config.client_hints != state.options.client_hints
         || config.metrics != state.options.metrics
         || config.keep_replaced_seconds != state.options.keep_replaced.as_secs_f64()
     {
-        tracing::warn!(
-            "memory_limit, client_hints, metrics and keep_replaced_seconds change only on restart"
-        );
+        tracing::warn!("client_hints, metrics and keep_replaced_seconds change only on restart");
     }
-    let residency = library::residency_for(&plans, state.options.memory_limit);
+    let opts = &state.options;
+    let (setting, layer) = match memlimit::choose(
+        config.memory_limit,
+        opts.memory_env.as_deref(),
+        opts.memory_cli.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let limit = memlimit::resolve(setting, layer, &memlimit::Probe::default());
+    tracing::info!(bytes = ?limit.bytes, source = limit.source, "memory limit");
+    state.set_memory(limit);
+    let residency = library::residency_for(&plans, limit.bytes);
+
+    let sampler = RssSampler::start();
     let started = Instant::now();
-    let previous = state.library();
-    let (lib, report) = Library::load(&plans, residency, Some(&previous));
-    drop(previous);
-    state.metrics.library_built(started.elapsed());
+    let mut lib = (*state.library()).clone();
+    let mut report = LoadReport::default();
+    for plan in &plans {
+        let old = lib.videos.get(&plan.id).cloned();
+        let old_fp = lib.fingerprints.get(&plan.id).cloned();
+        let previous = old.as_deref().zip(old_fp.as_ref());
+        match library::refresh(plan, residency, previous) {
+            Refresh::Unchanged => report.reused += 1,
+            Refresh::SameContent(fp) => {
+                tracing::info!(id = %plan.id, "files touched but unchanged: not rebuilt");
+                lib.fingerprints.insert(plan.id.clone(), fp);
+                report.reused += 1;
+            }
+            Refresh::Built(v, fp) => {
+                lib.videos.insert(plan.id.clone(), Arc::new(*v));
+                lib.fingerprints.insert(plan.id.clone(), fp);
+                state.swap(lib.clone());
+                report.built += 1;
+            }
+            Refresh::Failed(e) => {
+                if old.is_some() {
+                    tracing::error!(id = %plan.id, "video not rebuilt, keeping the previous version: {e}");
+                } else {
+                    tracing::error!(id = %plan.id, "video skipped: {e}");
+                }
+                report.failed.push((plan.id.clone(), e));
+            }
+        }
+    }
+    lib.videos.retain(|id, _| plans.iter().any(|p| &p.id == id));
+    lib.fingerprints.retain(|id, _| plans.iter().any(|p| &p.id == id));
     state.swap(lib);
-    if report.failed.is_empty() {
+    let peak = sampler.stop();
+    state.metrics.library_built(started.elapsed());
+    let ok = report.failed.is_empty();
+    state.last_reload_ok.store(ok, Relaxed);
+    if ok {
         state.metrics.reload_success.fetch_add(1, Relaxed);
     } else {
         state.metrics.reload_failure.fetch_add(1, Relaxed);
@@ -51,9 +97,37 @@ pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String
         reused = report.reused,
         failed = report.failed.len(),
         ms = started.elapsed().as_millis() as u64,
+        peak_rss_mib = peak.map(|b| b as f64 / 1048576.0),
         "reloaded"
     );
     Ok(report)
+}
+
+/// Samples RSS every 100 ms on a thread until stopped; returns the highest value.
+struct RssSampler {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<Option<u64>>,
+}
+
+impl RssSampler {
+    fn start() -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut peak = crate::rss::current();
+            while !flag.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                peak = peak.max(crate::rss::current());
+            }
+            peak.max(crate::rss::current())
+        });
+        Self { stop, thread }
+    }
+
+    fn stop(self) -> Option<u64> {
+        self.stop.store(true, Relaxed);
+        self.thread.join().ok().flatten()
+    }
 }
 
 /// Runs a reload each time `trigger` fires; triggers during a reload coalesce into one more.
@@ -167,7 +241,7 @@ mod tests {
 
     fn start(config: &Path) -> Arc<AppState> {
         let (_, plans) = Config::from_file(config).unwrap();
-        let (lib, report) = Library::load(&plans, library::Residency::Prebuilt, None);
+        let (lib, report) = library::Library::load(&plans, library::Residency::Prebuilt);
         assert!(report.failed.is_empty());
         AppState::new(lib, Options::default())
     }
@@ -196,6 +270,18 @@ mod tests {
         assert_eq!((r.built, r.reused), (0, 1));
         assert!(Arc::ptr_eq(&old_video, &state.library().videos["v"]));
 
+        // Touched but identical: content hash says unchanged, nothing rebuilt.
+        let f = std::fs::File::options()
+            .write(true)
+            .open(dir.join("lo.mp4"))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        drop(f);
+        let r = reload(&state, &config).unwrap();
+        assert_eq!((r.built, r.reused), (0, 1));
+        assert!(Arc::ptr_eq(&old_video, &state.library().videos["v"]));
+
         // A different encode of the same size: new hashes.
         copy(&dir, "aligned-180-hevc.mp4", "lo.mp4");
         let r = reload(&state, &config).unwrap();
@@ -203,8 +289,9 @@ mod tests {
         let after = hashes(&state);
         assert_eq!(after[0], before[0]);
         assert_ne!(after[1], before[1]);
-        // The request that held the old video can still finish.
+        // The request that held the old video can still finish; the kept copy has no bytes.
         assert!(old_video.renditions[1].segments[0].data.is_some());
+        drop(old_video);
 
         // Broken replacement: the previous version stays.
         std::fs::write(dir.join("lo.mp4"), b"not an mp4").unwrap();
@@ -220,9 +307,11 @@ mod tests {
         let m = &state.metrics;
         assert_eq!(
             (m.reload_success.load(Relaxed), m.reload_failure.load(Relaxed)),
-            (2, 2)
+            (3, 2)
         );
-        assert_eq!(m.library_builds.load(Relaxed), 3);
+        assert_eq!(m.library_builds.load(Relaxed), 4);
+        assert!(!state.last_reload_ok.load(Relaxed));
+        assert_eq!(state.health().unwrap_err(), ["last reload failed"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

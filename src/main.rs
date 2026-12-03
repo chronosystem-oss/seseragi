@@ -8,11 +8,14 @@ use std::time::Duration;
 use seseragi::config::Config;
 use seseragi::library::{self, Library, Residency};
 use seseragi::net::LimitedListener;
-use seseragi::reload;
 use seseragi::server::{AppState, Limits, Options};
+use seseragi::{memlimit, pressure, reload, rss};
 use tokio::sync::Notify;
 
-const USAGE: &str = "usage: seseragi [--check] <config.toml>\n\n  --check   load and validate every video, print a summary and exit";
+const USAGE: &str = "usage: seseragi [--check] [--memory-limit <size|auto|off>] <config.toml>
+
+  --check                 load and validate every video, print a summary and exit
+  --memory-limit <value>  e.g. 800M, 1.5GiB, auto, off; overrides SESERAGI_MEMORY_LIMIT and the config";
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -24,9 +27,21 @@ fn main() -> ExitCode {
 
     let mut check = false;
     let mut config = None;
-    for arg in std::env::args_os().skip(1) {
+    let mut memory_cli = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--check") => check = true,
+            Some("--memory-limit") => match args.next().and_then(|v| v.into_string().ok()) {
+                Some(v) => memory_cli = Some(v),
+                None => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
+            Some(a) if a.starts_with("--memory-limit=") => {
+                memory_cli = Some(a["--memory-limit=".len()..].to_string())
+            }
             Some("-h" | "--help") => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -47,7 +62,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    match run(&config, check) {
+    match run(&config, check, memory_cli) {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("{e:#}");
@@ -56,13 +71,23 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(path: &std::path::Path, check: bool) -> anyhow::Result<ExitCode> {
+fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyhow::Result<ExitCode> {
     let (config, plans) = Config::from_file(path)?;
-    let limit = config.memory_limit.map(|b| b.0);
+    let memory_env = std::env::var(memlimit::ENV).ok();
+    let (setting, layer) =
+        memlimit::choose(config.memory_limit, memory_env.as_deref(), memory_cli.as_deref())
+            .map_err(anyhow::Error::msg)?;
+    let memory = memlimit::resolve(setting, layer, &memlimit::Probe::default());
+    tracing::info!(
+        mib = memory.bytes.map(|b| b as f64 / 1048576.0),
+        source = memory.source,
+        "memory limit"
+    );
+    let limit = memory.bytes;
 
     if check {
         // Segment bytes are only needed for their hashes here.
-        let (library, report) = Library::load(&plans, Residency::Lazy, None);
+        let (library, report) = Library::load(&plans, Residency::Lazy);
         for plan in &plans {
             let Some(v) = library.videos.get(&plan.id) else {
                 continue;
@@ -101,13 +126,15 @@ fn run(path: &std::path::Path, check: bool) -> anyhow::Result<ExitCode> {
 
     let residency = library::residency_for(&plans, limit);
     let started = std::time::Instant::now();
-    let (library, _) = Library::load(&plans, residency, None);
+    let (library, _) = Library::load(&plans, residency);
     let state = AppState::new(
         library,
         Options {
             client_hints: config.client_hints,
             metrics: config.metrics,
-            memory_limit: limit,
+            memory,
+            memory_env,
+            memory_cli,
             keep_replaced: Duration::from_secs_f64(config.keep_replaced_seconds),
         },
     );
@@ -127,14 +154,7 @@ fn run(path: &std::path::Path, check: bool) -> anyhow::Result<ExitCode> {
             ?residency,
             "listening"
         );
-        let expiring = state.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                tick.tick().await;
-                expiring.expire_retired();
-            }
-        });
+        tokio::spawn(monitor(state.clone()));
         let trigger = Arc::new(Notify::new());
         tokio::spawn(reload::run(state.clone(), config_path.clone(), trigger.clone()));
         #[cfg(unix)]
@@ -154,6 +174,27 @@ fn run(path: &std::path::Path, check: bool) -> anyhow::Result<ExitCode> {
             .await?;
         Ok(ExitCode::SUCCESS)
     })
+}
+
+/// Every 5 s: RSS, memory pressure (Linux cgroup v2 only), expiry of replaced versions.
+async fn monitor(state: Arc<AppState>) {
+    let files = pressure::files(&memlimit::Probe::default());
+    match &files {
+        Some(f) => tracing::info!(file = %f.pressure.display(), "watching memory pressure"),
+        None => tracing::debug!("no cgroup memory.pressure: pressure handling off"),
+    }
+    let mut control = pressure::Controller::default();
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tick.tick().await;
+        let f = files.clone();
+        let (reading, rss) =
+            tokio::task::spawn_blocking(move || (f.as_ref().and_then(pressure::read), rss::current()))
+                .await
+                .unwrap_or((None, None));
+        let factor = control.step(reading);
+        state.check(rss, factor, control.under_pressure);
+    }
 }
 
 async fn shutdown() {

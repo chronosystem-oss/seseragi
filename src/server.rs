@@ -2,6 +2,7 @@
 //! filesystem from here.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +19,8 @@ use http_body::Body as _;
 use tokio::sync::OnceCell;
 
 use crate::cache::SegmentCache;
-use crate::library::{Library, Rendition, Video};
+use crate::library::{self, Library, Rendition, Video};
+use crate::memlimit::Resolved;
 use crate::metrics::{Gauges, Kind, Metrics};
 use crate::range::{self, ByteRange};
 use crate::select::{self, Hints};
@@ -35,7 +37,12 @@ pub struct Options {
     pub client_hints: bool,
     /// Serve `/metrics`.
     pub metrics: bool,
-    pub memory_limit: Option<u64>,
+    /// The memory limit at startup and where it came from.
+    pub memory: Resolved,
+    /// `SESERAGI_MEMORY_LIMIT` and `--memory-limit` as given at startup (they outrank the config
+    /// file on reload too).
+    pub memory_env: Option<String>,
+    pub memory_cli: Option<String>,
     /// How long a replaced version stays reachable by its hashed URLs, for players that loaded
     /// its playlist before the replacement.
     pub keep_replaced: Duration,
@@ -46,9 +53,35 @@ impl Default for Options {
         Self {
             client_hints: true,
             metrics: true,
-            memory_limit: None,
+            memory: Resolved {
+                bytes: None,
+                source: "off",
+            },
+            memory_env: None,
+            memory_cli: None,
             keep_replaced: Duration::from_secs(600),
         }
+    }
+}
+
+/// Health checks that must fail this many times in a row (5 s apart) to count.
+pub const OVER_LIMIT_CHECKS: u32 = 3;
+
+#[derive(Debug, Clone)]
+pub struct MemState {
+    pub configured: Resolved,
+    /// Lowered under memory pressure (1.0 = the configured limit).
+    pub factor: f64,
+    pub under_pressure: bool,
+    pub rss: Option<u64>,
+    pub peak_rss: u64,
+    /// Consecutive checks with RSS above 95% of the effective limit.
+    pub over_checks: u32,
+}
+
+impl MemState {
+    pub fn effective(&self) -> Option<u64> {
+        self.configured.bytes.map(|b| (b as f64 * self.factor) as u64)
     }
 }
 
@@ -62,8 +95,10 @@ pub struct AppState {
     pub metrics: Metrics,
     pub options: Options,
     building: Mutex<HashMap<String, Pending>>,
-    /// Replaced or removed versions, newest last, with the time they left service.
+    /// Replaced or removed versions (without segment bytes), newest last.
     retired: Mutex<Vec<(Instant, Arc<Video>)>>,
+    mem: Mutex<MemState>,
+    pub last_reload_ok: AtomicBool,
 }
 
 impl AppState {
@@ -72,9 +107,18 @@ impl AppState {
             library: ArcSwap::from_pointee(Library::default()),
             cache: SegmentCache::default(),
             metrics: Metrics::default(),
+            mem: Mutex::new(MemState {
+                configured: options.memory,
+                factor: 1.0,
+                under_pressure: false,
+                rss: None,
+                peak_rss: 0,
+                over_checks: 0,
+            }),
             options,
             building: Mutex::default(),
             retired: Mutex::default(),
+            last_reload_ok: AtomicBool::new(true),
         });
         state.swap(library);
         state
@@ -84,7 +128,23 @@ impl AppState {
         self.library.load_full()
     }
 
-    /// Puts `library` in service. Versions it replaces stay reachable for `keep_replaced`.
+    pub fn mem(&self) -> MemState {
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The limit now in force (configured, lowered under pressure).
+    pub fn memory_limit(&self) -> Option<u64> {
+        self.mem().effective()
+    }
+
+    /// A new configured limit (reload).
+    pub fn set_memory(&self, configured: Resolved) {
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).configured = configured;
+        self.apply_limit();
+    }
+
+    /// Puts `library` in service. A version it replaces stays reachable for `keep_replaced`,
+    /// without its segment bytes: those are rebuilt on request from the old file.
     pub fn swap(&self, library: Library) {
         let library = Arc::new(library);
         let old = self.library.swap(library.clone());
@@ -93,53 +153,121 @@ impl AppState {
             let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
             for v in old.videos.values() {
                 if !library.videos.get(&v.id).is_some_and(|n| Arc::ptr_eq(n, v)) {
-                    retired.push((now, v.clone()));
+                    retired.push((now, Arc::new(v.light())));
                 }
             }
         }
+        drop(old);
         self.expire_retired();
     }
 
-    /// Drops replaced versions older than `keep_replaced` and resizes the cache to what the
-    /// memory limit leaves after resident data.
+    /// Drops replaced versions older than `keep_replaced`, then resizes the cache.
     pub fn expire_retired(&self) {
         let keep = self.options.keep_replaced;
         self.retired
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(t, _)| t.elapsed() < keep);
+        self.apply_limit();
+    }
+
+    /// The cache gets the media budget of the effective limit minus resident data.
+    fn apply_limit(&self) {
+        let Some(limit) = self.memory_limit() else {
+            self.cache.set_capacity(0);
+            return;
+        };
+        let budget = library::media_budget(limit);
         let resident = self.resident_bytes() as u64;
-        if let Some(limit) = self.options.memory_limit {
-            if resident > limit {
-                tracing::warn!(resident, limit, "resident data alone exceeds memory_limit");
-            }
-            let capacity = limit.saturating_sub(resident);
-            self.cache
-                .set_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
+        if resident > budget {
+            tracing::warn!(resident, budget, "resident media alone exceeds the media budget");
         }
+        let capacity = budget.saturating_sub(resident);
+        self.cache
+            .set_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
     }
 
     fn resident_bytes(&self) -> usize {
-        let retired: usize = self
-            .retired
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(_, v)| v.resident_bytes())
-            .sum();
-        self.library().resident_bytes() + retired
+        self.resident_by_kind().iter().sum()
+    }
+
+    /// [playlist, init, segment] bytes held, current and replaced versions.
+    fn resident_by_kind(&self) -> [usize; 3] {
+        let lib = self.library();
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        lib.videos
+            .values()
+            .chain(retired.iter().map(|(_, v)| v))
+            .map(|v| v.resident_by_kind())
+            .fold([0; 3], |a, b| [a[0] + b.0, a[1] + b.1, a[2] + b.2])
+    }
+
+    /// One periodic check: RSS, memory pressure (a factor from [`crate::pressure`]), expiry.
+    pub fn check(&self, rss: Option<u64>, factor: f64, under_pressure: bool) {
+        {
+            let mut m = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+            if (m.factor - factor).abs() > 1e-9 {
+                tracing::warn!(
+                    factor,
+                    limit = m.configured.bytes.map(|b| (b as f64 * factor) as u64),
+                    under_pressure,
+                    "memory pressure: effective limit changed"
+                );
+            }
+            m.factor = factor;
+            m.under_pressure = under_pressure;
+            m.rss = rss;
+            m.peak_rss = m
+                .peak_rss
+                .max(rss.unwrap_or(0))
+                .max(crate::rss::peak().unwrap_or(0));
+            let over = matches!((rss, m.effective()), (Some(r), Some(l)) if r as f64 > l as f64 * 0.95);
+            m.over_checks = if over { m.over_checks + 1 } else { 0 };
+        }
+        self.expire_retired();
+    }
+
+    /// Ok, or the reasons the server is degraded.
+    pub fn health(&self) -> Result<(), Vec<String>> {
+        let mut why = Vec::new();
+        if self.library().videos.is_empty() {
+            why.push("no video loaded".to_string());
+        }
+        if !self.last_reload_ok.load(Relaxed) {
+            why.push("last reload failed".to_string());
+        }
+        let m = self.mem();
+        if m.over_checks >= OVER_LIMIT_CHECKS {
+            why.push(format!(
+                "memory above 95% of the limit (rss {} of {} bytes)",
+                m.rss.unwrap_or(0),
+                m.effective().unwrap_or(0)
+            ));
+        }
+        if why.is_empty() { Ok(()) } else { Err(why) }
     }
 
     pub fn gauges(&self) -> Gauges {
         let lib = self.library();
         let c = self.cache.stats();
+        let m = self.mem();
+        let [playlist, init, segment] = self.resident_by_kind();
         Gauges {
             videos: lib.videos.len(),
-            resident_bytes: self.resident_bytes(),
+            resident_playlist: playlist,
+            resident_init: init,
+            resident_segment: segment,
             cache_bytes: c.used,
             cache_entries: c.entries,
             cache_evictions: c.evictions,
-            memory_limit: self.options.memory_limit,
+            cache_rejected: c.rejected,
+            memory_limit: m.configured.bytes,
+            effective_limit: m.effective(),
+            limit_source: m.configured.source,
+            under_pressure: m.under_pressure,
+            rss: m.rss,
+            peak_rss: m.peak_rss,
+            healthy: self.health().is_ok(),
         }
     }
 
@@ -192,7 +320,9 @@ impl AppState {
                     .await
                     .unwrap_or_else(|e| Err(format!("segment builder failed: {e}")));
                 match &built {
-                    Ok(d) => self.cache.insert(&seg.hash, d.clone()),
+                    Ok(d) => self
+                        .cache
+                        .insert(&seg.hash, d.clone(), video.renditions[r].bandwidth),
                     Err(e) => {
                         self.metrics.segment_build_errors.fetch_add(1, Relaxed);
                         tracing::error!(video = %video.id, "{e}");
@@ -272,8 +402,16 @@ async fn count(State(state): State<Arc<AppState>>, req: Request, next: Next) -> 
     res
 }
 
-async fn healthz() -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, "no-store")], "ok\n")
+async fn healthz(State(state): State<Arc<AppState>>) -> Response {
+    match state.health() {
+        Ok(()) => ([(header::CACHE_CONTROL, "no-store")], "ok\n").into_response(),
+        Err(why) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            format!("degraded: {}\n", why.join("; ")),
+        )
+            .into_response(),
+    }
 }
 
 async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -525,7 +663,11 @@ mod tests {
     ];
 
     fn state_with(residency: Residency, options: Options) -> Arc<AppState> {
-        let v = video_with("demo", &FILES, 2.0, residency).unwrap();
+        let mut v = video_with("demo", &FILES, 2.0, residency).unwrap();
+        if residency == Residency::Lazy {
+            // The fixtures are shorter than PINNED_SECONDS; drop the bytes to exercise the cache.
+            v = v.light();
+        }
         let mut lib = Library::default();
         lib.videos.insert("demo".into(), Arc::new(v));
         AppState::new(lib, options)
@@ -758,12 +900,15 @@ mod tests {
         let probe = state_with(Residency::Lazy, Options::default());
         let resident = probe.library().resident_bytes() as u64;
         let one = probe.library().videos["demo"].renditions[0].segments[0].len as u64;
-        // Room for about two segments of the largest rendition.
-        let limit = resident + 2 * one + one / 2;
+        // Media budget (80% of the limit) for about two segments of the largest rendition.
+        let limit = (resident + 2 * one + one / 2) * 5 / 4 + 5;
         let state = state_with(
             Residency::Lazy,
             Options {
-                memory_limit: Some(limit),
+                memory: Resolved {
+                    bytes: Some(limit),
+                    source: "config",
+                },
                 ..Options::default()
             },
         );
@@ -775,7 +920,8 @@ mod tests {
                 assert_eq!(s, StatusCode::OK, "round {round} segment {n}");
                 assert_eq!(b, data);
                 let g = state.gauges();
-                assert!(g.resident_bytes as u64 + g.cache_bytes as u64 <= limit);
+                let resident = g.resident_playlist + g.resident_init + g.resident_segment;
+                assert!((resident + g.cache_bytes) as u64 <= limit * 4 / 5);
             }
         }
         let m = &state.metrics;
@@ -798,7 +944,10 @@ mod tests {
         let state = state_with(
             Residency::Lazy,
             Options {
-                memory_limit: Some(u64::MAX),
+                memory: Resolved {
+                    bytes: Some(u64::MAX / 2),
+                    source: "config",
+                },
                 ..Options::default()
             },
         );
@@ -883,7 +1032,10 @@ mod tests {
         let (s, _, b) = call(&app, "GET", &new_seg, None).await;
         assert_eq!((s, b), (StatusCode::OK, new_data));
         assert_ne!(call(&app, "GET", "/v/demo/master.m3u8", None).await.2, old_master);
-        assert!(state.gauges().resident_bytes > state.library().resident_bytes());
+        let g = state.gauges();
+        assert!(
+            g.resident_playlist + g.resident_init + g.resident_segment > state.library().resident_bytes()
+        );
 
         // Removed entirely: still reachable by hash.
         state.swap(Library::default());
@@ -908,6 +1060,57 @@ mod tests {
         state.swap(Library::default());
         assert!(state.retired.lock().unwrap().is_empty());
         assert_eq!(call(&app, "GET", &seg, None).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(state.gauges().resident_bytes, 0);
+        let g = state.gauges();
+        assert_eq!(g.resident_playlist + g.resident_init + g.resident_segment, 0);
+    }
+
+    #[tokio::test]
+    async fn healthz_states() {
+        let state = state_with(
+            Residency::Prebuilt,
+            Options {
+                memory: Resolved {
+                    bytes: Some(1_000_000),
+                    source: "config",
+                },
+                ..Options::default()
+            },
+        );
+        let app = router(state.clone());
+        assert_eq!(call(&app, "GET", "/healthz", None).await.0, StatusCode::OK);
+
+        // Over 95% of the limit: degraded only after OVER_LIMIT_CHECKS checks in a row.
+        for _ in 0..OVER_LIMIT_CHECKS - 1 {
+            state.check(Some(990_000), 1.0, false);
+        }
+        assert!(state.health().is_ok());
+        state.check(Some(900_000), 1.0, false);
+        state.check(Some(990_000), 1.0, false);
+        assert!(state.health().is_ok());
+        for _ in 0..OVER_LIMIT_CHECKS {
+            state.check(Some(990_000), 1.0, false);
+        }
+        let (s, _, b) = call(&app, "GET", "/healthz", None).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            std::str::from_utf8(&b)
+                .unwrap()
+                .starts_with("degraded: memory above 95%")
+        );
+
+        // Pressure lowers the effective limit; fine again once memory drops.
+        state.check(Some(100_000), 0.9, true);
+        assert_eq!(state.memory_limit(), Some(900_000));
+        assert!(state.gauges().under_pressure);
+        assert!(state.health().is_ok());
+
+        state.last_reload_ok.store(false, Relaxed);
+        state.swap(Library::default());
+        let why = state.health().unwrap_err();
+        assert_eq!(why, ["no video loaded", "last reload failed"]);
+        let (s, _, b) = call(&app, "GET", "/healthz", None).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(&b[..], b"degraded: no video loaded; last reload failed\n");
+        assert!(!state.gauges().healthy);
     }
 }

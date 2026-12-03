@@ -46,11 +46,22 @@ pub struct Metrics {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Gauges {
     pub videos: usize,
-    pub resident_bytes: usize,
+    pub resident_playlist: usize,
+    pub resident_init: usize,
+    pub resident_segment: usize,
     pub cache_bytes: usize,
     pub cache_entries: usize,
     pub cache_evictions: u64,
+    pub cache_rejected: u64,
+    /// Configured limit and where it came from.
     pub memory_limit: Option<u64>,
+    pub limit_source: &'static str,
+    /// The limit in force (lower under memory pressure).
+    pub effective_limit: Option<u64>,
+    pub under_pressure: bool,
+    pub rss: Option<u64>,
+    pub peak_rss: u64,
+    pub healthy: bool,
 }
 
 impl Metrics {
@@ -137,21 +148,91 @@ impl Metrics {
             &mut out,
             "seseragi_memory_bytes",
             "gauge",
-            "Media bytes held: resident (playlists, init, prebuilt segments) and cache.",
+            "Media bytes held, by part: playlists, init and segments resident, and the segment cache.",
             [
-                ("{part=\"resident\"}".to_string(), g.resident_bytes.to_string()),
-                ("{part=\"cache\"}".to_string(), g.cache_bytes.to_string()),
-            ],
+                ("playlist", g.resident_playlist),
+                ("init", g.resident_init),
+                ("segment", g.resident_segment),
+                ("cache", g.cache_bytes),
+            ]
+            .map(|(k, v)| (format!("{{part=\"{k}\"}}"), v.to_string())),
+        );
+        let hits = self.cache_hits.load(Relaxed);
+        let lookups = hits + self.cache_misses.load(Relaxed);
+        let ratio = if lookups == 0 {
+            0.0
+        } else {
+            hits as f64 / lookups as f64
+        };
+        family(
+            &mut out,
+            "seseragi_segment_cache_hit_ratio",
+            "gauge",
+            "Cache hits over lazy segment lookups.",
+            one(format!("{ratio:.4}")),
+        );
+        family(
+            &mut out,
+            "seseragi_segment_cache_rejected_total",
+            "counter",
+            "Segments not admitted to the cache (colder than the victim).",
+            one(g.cache_rejected.to_string()),
         );
         if let Some(limit) = g.memory_limit {
             family(
                 &mut out,
                 "seseragi_memory_limit_bytes",
                 "gauge",
-                "Configured memory_limit.",
+                "Configured memory limit.",
                 one(limit.to_string()),
             );
         }
+        if let Some(limit) = g.effective_limit {
+            family(
+                &mut out,
+                "seseragi_memory_effective_limit_bytes",
+                "gauge",
+                "Memory limit in force, lowered under memory pressure.",
+                one(limit.to_string()),
+            );
+        }
+        family(
+            &mut out,
+            "seseragi_memory_limit_info",
+            "gauge",
+            "Where the memory limit came from (cli, env, config, cgroup_v2, cgroup_v1, physical_memory, fallback, default).",
+            [(format!("{{source=\"{}\"}}", g.limit_source), "1".to_string())],
+        );
+        family(
+            &mut out,
+            "seseragi_memory_pressure",
+            "gauge",
+            "1 while the cgroup reports memory pressure.",
+            one(u8::from(g.under_pressure).to_string()),
+        );
+        if let Some(rss) = g.rss {
+            family(
+                &mut out,
+                "seseragi_resident_set_bytes",
+                "gauge",
+                "Resident set size of the process.",
+                one(rss.to_string()),
+            );
+        }
+        family(
+            &mut out,
+            "seseragi_resident_set_peak_bytes",
+            "gauge",
+            "Highest resident set size seen.",
+            one(g.peak_rss.to_string()),
+        );
+        family(
+            &mut out,
+            "seseragi_healthy",
+            "gauge",
+            "1 when /healthz answers ok.",
+            one(u8::from(g.healthy).to_string()),
+        );
         family(
             &mut out,
             "seseragi_videos",
@@ -295,11 +376,15 @@ pub(crate) mod tests {
         m.cache_hits.fetch_add(3, Relaxed);
         let text = m.render(&Gauges {
             videos: 2,
-            resident_bytes: 10,
+            resident_segment: 10,
             cache_bytes: 20,
             cache_entries: 1,
             cache_evictions: 4,
             memory_limit: Some(100),
+            effective_limit: Some(90),
+            limit_source: "env",
+            rss: Some(1000),
+            ..Gauges::default()
         });
         let n = check_exposition(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         assert!(n >= 20, "{text}");
@@ -308,10 +393,14 @@ pub(crate) mod tests {
         assert!(text.contains("seseragi_library_last_build_seconds 1.500000\n"));
         assert!(text.contains("seseragi_memory_limit_bytes 100\n"));
         assert!(text.contains("seseragi_segment_cache_hits_total 3\n"));
+        assert!(text.contains("seseragi_segment_cache_hit_ratio 1.0000\n"));
+        assert!(text.contains("seseragi_memory_limit_info{source=\"env\"} 1\n"));
+        assert!(text.contains("seseragi_memory_effective_limit_bytes 90\n"));
+        assert!(text.contains("seseragi_memory_bytes{part=\"segment\"} 10\n"));
 
         let no_limit = m.render(&Gauges::default());
         check_exposition(&no_limit).unwrap();
-        assert!(!no_limit.contains("memory_limit"));
+        assert!(!no_limit.contains("seseragi_memory_limit_bytes"));
     }
 
     #[test]
