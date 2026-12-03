@@ -148,11 +148,11 @@ the DPR up to 1, 2, 3 or 4 and matches the viewport width per DPR (rounding up c
 more near a threshold, never one fewer):
 
 ```nginx
-map $http_save_data $sesera_save_data {
+map $http_save_data $seseragi_save_data {
     default "";
     "~*^\s*on\s*$" on;
 }
-map $http_sec_ch_dpr $sesera_dpr {
+map $http_sec_ch_dpr $seseragi_dpr {
     default 1;                              # absent or unreadable: DPR 1, as seseragi assumes
     "~^(0(\.[0-9]*)?|1(\.0*)?)$" 1;
     "~^(1\.[0-9]*|2(\.0*)?)$" 2;
@@ -160,7 +160,7 @@ map $http_sec_ch_dpr $sesera_dpr {
     "~^[0-9]+(\.[0-9]*)?$" 4;
 }
 # viewport width x DPR against the thresholds 854 and 1280; regexes are tried in order
-map "$sesera_dpr:$http_sec_ch_viewport_width" $sesera_width {
+map "$seseragi_dpr:$http_sec_ch_viewport_width" $seseragi_width {
     default "";                             # no viewport width: no hint
     "~^1:([0-9]{1,2}|[1-7][0-9]{2}|8[0-4][0-9]|85[0-3])$" 1;
     "~^1:([0-9]{1,3}|1[0-1][0-9]{2}|12[0-6][0-9]|127[0-9])$" 854;
@@ -186,11 +186,11 @@ server {
         proxy_pass http://seseragi;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
-        proxy_set_header Save-Data $sesera_save_data;
-        proxy_set_header Sec-CH-Viewport-Width $sesera_width;   # empty: not sent
+        proxy_set_header Save-Data $seseragi_save_data;
+        proxy_set_header Sec-CH-Viewport-Width $seseragi_width;   # empty: not sent
         proxy_set_header Sec-CH-DPR "";
         proxy_cache video;
-        proxy_cache_key "$scheme$host$request_uri|$sesera_save_data|$sesera_width";
+        proxy_cache_key "$scheme$host$request_uri|$seseragi_save_data|$seseragi_width";
         proxy_ignore_headers Vary;              # the key already holds what Vary names
     }
     location /v/ {
