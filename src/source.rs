@@ -105,8 +105,11 @@ pub struct Sample {
 }
 
 impl Sample {
+    /// Presentation time. Loading checks that it fits; saturates rather than wraps otherwise.
     pub fn pts(&self) -> i64 {
-        self.dts as i64 + self.cts
+        i64::try_from(self.dts)
+            .unwrap_or(i64::MAX)
+            .saturating_add(self.cts)
     }
 }
 
@@ -166,8 +169,33 @@ fn err<T>(msg: impl Into<String>) -> Result<T, LoadError> {
     Err(LoadError(msg.into()))
 }
 
-/// Byte range of each top-level box: (kind, start of box, end of box).
-fn top_level_boxes(r: &dyn ReadAt) -> Result<Vec<(FourCC, u64, u64)>, LoadError> {
+/// One top-level box: its kind, where it starts and ends, and where its payload starts.
+#[derive(Debug, Clone, Copy)]
+struct TopBox {
+    kind: FourCC,
+    start: u64,
+    body: u64,
+    end: u64,
+}
+
+/// Payload ranges of the `mdat` boxes, in file order: where sample bytes may lie.
+#[derive(Debug, Default)]
+struct MediaData(Vec<(u64, u64)>);
+
+impl MediaData {
+    fn total(&self) -> u64 {
+        self.0.iter().map(|(a, b)| b - a).sum()
+    }
+
+    /// Whether `start..end` lies inside one `mdat` payload.
+    fn contains(&self, start: u64, end: u64) -> bool {
+        let i = self.0.partition_point(|&(_, e)| e < end);
+        self.0.get(i).is_some_and(|&(a, e)| a <= start && end <= e)
+    }
+}
+
+/// Every top-level box, in file order.
+fn top_level_boxes(r: &dyn ReadAt) -> Result<Vec<TopBox>, LoadError> {
     let len = r.len();
     let io = |pos: u64, e: std::io::Error| LoadError(format!("cannot read box header at byte {pos}: {e}"));
     let mut boxes = Vec::new();
@@ -196,7 +224,12 @@ fn top_level_boxes(r: &dyn ReadAt) -> Result<Vec<(FourCC, u64, u64)>, LoadError>
         if size < header || size > rest {
             return err(format!("box '{kind}' at byte {pos} has invalid size {size}"));
         }
-        boxes.push((kind, pos, pos + size));
+        boxes.push(TopBox {
+            kind,
+            start: pos,
+            body: pos + header,
+            end: pos + size,
+        });
         pos += size;
     }
     Ok(boxes)
@@ -211,14 +244,14 @@ pub fn parse(data: Bytes) -> Result<Source, LoadError> {
 pub fn parse_from(r: &dyn ReadAt) -> Result<Source, LoadError> {
     let file_len = r.len();
     let boxes = top_level_boxes(r)?;
-    let mut moovs = boxes.iter().filter(|b| b.0 == Moov::KIND);
-    let Some(&(_, start, end)) = moovs.next() else {
+    let mut moovs = boxes.iter().filter(|b| b.kind == Moov::KIND);
+    let Some(&TopBox { start, end, .. }) = moovs.next() else {
         return err("no 'moov' box (is this an MP4 file?)");
     };
     if moovs.next().is_some() {
         return err("more than one 'moov' box");
     }
-    if boxes.iter().any(|b| b.0 == FourCC::new(b"moof")) {
+    if boxes.iter().any(|b| b.kind == FourCC::new(b"moof")) {
         return err("fragmented MP4 input is not supported; provide a regular (progressive) MP4");
     }
     if end - start > MAX_MOOV {
@@ -232,6 +265,13 @@ pub fn parse_from(r: &dyn ReadAt) -> Result<Source, LoadError> {
         .map_err(|e| LoadError(format!("cannot read 'moov': {e}")))?;
     let moov = Moov::decode(&mut &moov_bytes[..]).map_err(|e| LoadError(format!("invalid 'moov': {e}")))?;
     drop(moov_bytes);
+    let media = MediaData(
+        boxes
+            .iter()
+            .filter(|b| b.kind == FourCC::new(b"mdat"))
+            .map(|b| (b.body, b.end))
+            .collect(),
+    );
 
     let mut video = None;
     let mut audio = None;
@@ -262,7 +302,7 @@ pub fn parse_from(r: &dyn ReadAt) -> Result<Source, LoadError> {
     let video_codec = single_codec(video)?;
     let video_info = codec::video_info(video_codec).map_err(LoadError)?;
     let video_edit = Edit::of(video)?;
-    let video = build_track(video, file_len, Some(video_edit.media_time))?;
+    let video = build_track(video, &media, Some(video_edit.media_time))?;
     if video.samples.is_empty() {
         return err("video track has no samples");
     }
@@ -274,7 +314,7 @@ pub fn parse_from(r: &dyn ReadAt) -> Result<Source, LoadError> {
         Some(trak) => {
             let info = codec::audio_info(single_codec(trak)?).map_err(LoadError)?;
             let edit = Edit::of(trak)?;
-            let mut track = build_track(trak, file_len, None)?;
+            let mut track = build_track(trak, &media, None)?;
             // Video time 0 is the origin; place audio relative to it.
             let offset = edit.offset_from(&video_edit, movie_timescale, track.timescale);
             align_audio(&mut track, offset)?;
@@ -293,6 +333,7 @@ pub fn parse_from(r: &dyn ReadAt) -> Result<Source, LoadError> {
     {
         return err("invalid or duplicate track IDs");
     }
+    check_no_overlap(&video, audio.as_ref().map(|(a, _)| a))?;
 
     Ok(Source {
         moov,
@@ -352,6 +393,10 @@ fn align_audio(track: &mut Track, offset: i128) -> Result<(), LoadError> {
         let add = u64::try_from(offset).map_err(|_| range())?;
         for s in &mut track.samples {
             s.dts = s.dts.checked_add(add).ok_or_else(range)?;
+            i64::try_from(s.dts)
+                .ok()
+                .and_then(|d| d.checked_add(s.cts))
+                .ok_or_else(range)?;
         }
         return Ok(());
     }
@@ -369,6 +414,24 @@ fn align_audio(track: &mut Track, offset: i128) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// No byte of the file belongs to two samples (of one track or of both).
+fn check_no_overlap(video: &Track, audio: Option<&Track>) -> Result<(), LoadError> {
+    let mut ranges: Vec<(u64, u64)> = video
+        .samples
+        .iter()
+        .chain(audio.into_iter().flat_map(|a| &a.samples))
+        .map(|s| (s.offset, s.offset + u64::from(s.size)))
+        .collect();
+    ranges.sort_unstable();
+    match ranges.windows(2).find(|w| w[1].0 < w[0].1) {
+        Some(w) => err(format!(
+            "samples overlap in the file (bytes {}..{} and {}..{})",
+            w[0].0, w[0].1, w[1].0, w[1].1
+        )),
+        None => Ok(()),
+    }
+}
+
 fn single_codec(trak: &Trak) -> Result<&Codec, LoadError> {
     match trak.mdia.minf.stbl.stsd.codecs.as_slice() {
         [codec] => Ok(codec),
@@ -382,7 +445,7 @@ fn single_codec(trak: &Trak) -> Result<&Codec, LoadError> {
 
 /// Expands stts / ctts / stsc / stco / stsz / stss into one entry per sample. `video_shift` is the video edit's media time: subtracting it from the
 /// composition offsets gives the first frame presentation time 0 (negative offsets, trun v1).
-fn build_track(trak: &Trak, file_len: u64, video_shift: Option<u64>) -> Result<Track, LoadError> {
+fn build_track(trak: &Trak, media: &MediaData, video_shift: Option<u64>) -> Result<Track, LoadError> {
     let is_video = video_shift.is_some();
     let id = trak.tkhd.track_id;
     let stbl = &trak.mdia.minf.stbl;
@@ -391,19 +454,37 @@ fn build_track(trak: &Trak, file_len: u64, video_shift: Option<u64>) -> Result<T
         return err(format!("track {id}: timescale is 0"));
     }
 
+    // Before expanding anything: every sample has bytes, and together they fit in `mdat`. With
+    // no overlap (checked later) this bounds the sample count by the file size.
+    let (count, total, empty) = match &stbl.stsz.samples {
+        mp4_atom::StszSamples::Identical { count, size } => (
+            u64::from(*count),
+            u64::from(*count) * u64::from(*size),
+            *count > 0 && *size == 0,
+        ),
+        mp4_atom::StszSamples::Different { sizes } => (
+            sizes.len() as u64,
+            sizes.iter().map(|&s| u64::from(s)).sum(),
+            sizes.contains(&0),
+        ),
+    };
+    if count > u64::from(MAX_SAMPLES) {
+        return err(format!("track {id}: too many samples ({count})"));
+    }
+    if empty {
+        return err(format!("track {id}: a sample has size 0"));
+    }
+    if total > media.total() {
+        return err(format!(
+            "track {id}: samples add up to {total} bytes, more than the {} bytes of 'mdat'",
+            media.total()
+        ));
+    }
     let sizes: Vec<u32> = match &stbl.stsz.samples {
-        mp4_atom::StszSamples::Identical { count, size } => {
-            if *count > MAX_SAMPLES {
-                return err(format!("track {id}: too many samples ({count})"));
-            }
-            vec![*size; *count as usize]
-        }
+        mp4_atom::StszSamples::Identical { count, size } => vec![*size; *count as usize],
         mp4_atom::StszSamples::Different { sizes } => sizes.clone(),
     };
     let count = sizes.len();
-    if count as u64 > u64::from(MAX_SAMPLES) {
-        return err(format!("track {id}: too many samples ({count})"));
-    }
 
     // Decode times.
     let mut durations = Vec::with_capacity(count);
@@ -503,15 +584,26 @@ fn build_track(trak: &Trak, file_len: u64, video_shift: Option<u64>) -> Result<T
     let mut dts = 0u64;
     for i in 0..count {
         let end = offsets[i].checked_add(u64::from(sizes[i]));
-        if end.is_none_or(|e| e > file_len) {
-            return err(format!("track {id}: sample {} lies outside the file", i + 1));
+        if end.is_none_or(|e| !media.contains(offsets[i], e)) {
+            return err(format!("track {id}: sample {} lies outside 'mdat'", i + 1));
         }
+        let range = || {
+            LoadError(format!(
+                "track {id}: sample {}: composition time out of range",
+                i + 1
+            ))
+        };
+        let cts = ctts[i].checked_sub(shift).ok_or_else(range)?;
+        i64::try_from(dts)
+            .ok()
+            .and_then(|d| d.checked_add(cts))
+            .ok_or_else(range)?;
         samples.push(Sample {
             offset: offsets[i],
             size: sizes[i],
             dts,
             duration: durations[i],
-            cts: ctts[i] - shift,
+            cts,
             sync: sync[i],
         });
         dts = dts
@@ -530,7 +622,7 @@ fn build_track(trak: &Trak, file_len: u64, video_shift: Option<u64>) -> Result<T
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::fixture;
+    use crate::test_util::{craft, fixture};
 
     #[test]
     fn parses_h264_with_bframes() {
@@ -680,6 +772,87 @@ mod tests {
         for cut in [16, 100, 1000, 5000, full.len() / 2, full.len() - 1] {
             assert!(parse(full.slice(..cut)).is_err(), "cut at {cut}");
         }
+    }
+
+    fn video_stbl(m: &mut Moov) -> &mut mp4_atom::Stbl {
+        let t = m
+            .trak
+            .iter_mut()
+            .find(|t| t.mdia.hdlr.handler == FourCC::new(b"vide"))
+            .unwrap();
+        &mut t.mdia.minf.stbl
+    }
+
+    #[test]
+    fn crafted_tables_are_rejected() {
+        // Unchanged, the helper gives a file that loads.
+        assert!(parse(craft("aligned-180-h264.mp4", |_| {})).is_ok());
+
+        // One sample per chunk, every chunk at the same offset: samples overlap.
+        let e = parse(craft("aligned-180-h264.mp4", |m| {
+            let stbl = video_stbl(m);
+            let stco = stbl.stco.as_mut().unwrap();
+            stco.entries = vec![stco.entries[0]; 240];
+            stbl.stsc.entries = vec![mp4_atom::StscEntry {
+                first_chunk: 1,
+                samples_per_chunk: 1,
+                sample_description_index: 1,
+            }];
+        }))
+        .unwrap_err();
+        assert!(e.0.contains("overlap"), "{e}");
+
+        // The reviewer's case: one tiny sample repeated 20 million times from one chunk. Rejected
+        // before anything is expanded.
+        let e = parse(craft("aligned-180-h264.mp4", |m| {
+            let stbl = video_stbl(m);
+            let n = 20_000_000;
+            stbl.stsz.samples = mp4_atom::StszSamples::Identical { count: n, size: 16 };
+            stbl.stts.entries = vec![mp4_atom::SttsEntry {
+                sample_count: n,
+                sample_delta: 1,
+            }];
+            stbl.ctts = None;
+            stbl.stss = None;
+            stbl.stsc.entries = vec![mp4_atom::StscEntry {
+                first_chunk: 1,
+                samples_per_chunk: n,
+                sample_description_index: 1,
+            }];
+        }))
+        .unwrap_err();
+        assert!(e.0.contains("more than the"), "{e}");
+
+        // Sizes of zero would let the count grow without using bytes.
+        let e = parse(craft("aligned-180-h264.mp4", |m| {
+            if let mp4_atom::StszSamples::Different { sizes } = &mut video_stbl(m).stsz.samples {
+                sizes[3] = 0;
+            }
+        }))
+        .unwrap_err();
+        assert!(e.0.contains("size 0"), "{e}");
+
+        // A chunk pointing into `moov`: inside the file but not media data.
+        let e = parse(craft("aligned-180-h264.mp4", |m| {
+            video_stbl(m).stco.as_mut().unwrap().entries[0] = 40;
+        }))
+        .unwrap_err();
+        assert!(e.0.contains("outside 'mdat'"), "{e}");
+    }
+
+    #[test]
+    fn composition_overflow_is_an_error() {
+        let e = parse(craft("aligned-180-h264.mp4", |m| {
+            let t = m
+                .trak
+                .iter_mut()
+                .find(|t| t.mdia.hdlr.handler == FourCC::new(b"vide"))
+                .unwrap();
+            t.edts.as_mut().unwrap().elst.as_mut().unwrap().entries[0].media_time = Some(i64::MAX as u64);
+            t.mdia.minf.stbl.ctts.as_mut().unwrap().entries[0].sample_offset = -5;
+        }))
+        .unwrap_err();
+        assert!(e.0.contains("composition time out of range"), "{e}");
     }
 
     #[test]

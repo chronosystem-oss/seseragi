@@ -31,4 +31,37 @@ pub(crate) mod test_util {
             .join(name);
         Bytes::from(std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
     }
+
+    /// A fixture with its `moov` changed by `edit`. Chunk offsets are moved by the change in
+    /// `moov` size when `moov` comes before the media data, so they still point at the samples.
+    pub fn craft(name: &str, edit: impl FnOnce(&mut mp4_atom::Moov)) -> Bytes {
+        use mp4_atom::{Decode, Encode};
+        let data = fixture(name);
+        let start = (0..data.len() - 8)
+            .find(|&i| &data[i + 4..i + 8] == b"moov")
+            .expect("moov");
+        let len = u32::from_be_bytes(data[start..start + 4].try_into().unwrap()) as usize;
+        let mut moov = mp4_atom::Moov::decode(&mut &data[start..start + len]).unwrap();
+        edit(&mut moov);
+        let mut out = Vec::new();
+        moov.encode(&mut out).unwrap();
+        let delta = out.len() as i64 - len as i64;
+        if delta != 0 {
+            for t in &mut moov.trak {
+                if let Some(stco) = &mut t.mdia.minf.stbl.stco {
+                    for o in &mut stco.entries {
+                        if *o as usize > start {
+                            *o = (i64::from(*o) + delta) as u32;
+                        }
+                    }
+                }
+            }
+            out.clear();
+            moov.encode(&mut out).unwrap();
+        }
+        let mut file = data[..start].to_vec();
+        file.extend_from_slice(&out);
+        file.extend_from_slice(&data[start + len..]);
+        Bytes::from(file)
+    }
 }
