@@ -2,8 +2,8 @@
 //! filesystem from here.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use http_body::Body as _;
-use tokio::sync::OnceCell;
+use tokio::sync::{Semaphore, watch};
 
 use crate::cache::SegmentCache;
 use crate::library::{self, Library, Rendition, Video};
@@ -85,7 +85,8 @@ impl MemState {
     }
 }
 
-type Pending = Arc<OnceCell<Result<Bytes, String>>>;
+/// The outcome of a segment build, once there is one.
+type Pending = watch::Receiver<Option<Result<Bytes, String>>>;
 
 /// Shared by all requests. The library is swapped whole on reload; a request keeps the
 /// `Arc<Video>` it started with.
@@ -94,7 +95,14 @@ pub struct AppState {
     pub cache: SegmentCache,
     pub metrics: Metrics,
     pub options: Options,
+    /// Segments being built on request, by hash: later requests wait for the same build.
     building: Mutex<HashMap<String, Pending>>,
+    /// Bytes of the segments being built (counted against the media budget).
+    building_bytes: AtomicUsize,
+    /// Media budget left after resident data; the cache gets this minus `building_bytes`.
+    cache_room: AtomicUsize,
+    /// Builds running at once (each holds a whole segment in memory and a blocking thread).
+    build_slots: Arc<Semaphore>,
     /// Replaced or removed versions (without segment bytes), newest last.
     retired: Mutex<Vec<(Instant, Arc<Video>)>>,
     mem: Mutex<MemState>,
@@ -117,6 +125,11 @@ impl AppState {
             }),
             options,
             building: Mutex::default(),
+            building_bytes: AtomicUsize::new(0),
+            cache_room: AtomicUsize::new(0),
+            build_slots: Arc::new(Semaphore::new(
+                std::thread::available_parallelism().map_or(2, |n| n.get()),
+            )),
             retired: Mutex::default(),
             last_reload_ok: AtomicBool::new(true),
         });
@@ -171,9 +184,11 @@ impl AppState {
         self.apply_limit();
     }
 
-    /// The cache gets the media budget of the effective limit minus resident data.
+    /// The cache gets the media budget of the effective limit minus resident data and the
+    /// segments being built.
     fn apply_limit(&self) {
         let Some(limit) = self.memory_limit() else {
+            self.cache_room.store(0, Relaxed);
             self.cache.set_capacity(0);
             return;
         };
@@ -182,9 +197,17 @@ impl AppState {
         if resident > budget {
             tracing::warn!(resident, budget, "resident media alone exceeds the media budget");
         }
-        let capacity = budget.saturating_sub(resident);
+        let room = budget.saturating_sub(resident);
+        self.cache_room
+            .store(usize::try_from(room).unwrap_or(usize::MAX), Relaxed);
+        self.fit_cache();
+    }
+
+    /// Cache capacity: the room left by resident data, minus the segments being built.
+    fn fit_cache(&self) {
+        let room = self.cache_room.load(Relaxed);
         self.cache
-            .set_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
+            .set_capacity(room.saturating_sub(self.building_bytes.load(Relaxed)));
     }
 
     fn resident_bytes(&self) -> usize {
@@ -258,6 +281,7 @@ impl AppState {
             resident_init: init,
             resident_segment: segment,
             cache_bytes: c.used,
+            building_bytes: self.building_bytes.load(Relaxed),
             cache_entries: c.entries,
             cache_evictions: c.evictions,
             cache_rejected: c.rejected,
@@ -299,7 +323,10 @@ impl AppState {
     }
 
     /// Segment bytes: prebuilt, cached, or built now (once, however many requests wait for it).
-    async fn segment(&self, video: &Arc<Video>, r: usize, n: usize) -> Result<Bytes, String> {
+    ///
+    /// The build runs in its own task, which puts the result in the cache and removes the map
+    /// entry: requests that give up waiting do not stop it, and the next request finds the result.
+    async fn segment(self: &Arc<Self>, video: &Arc<Video>, r: usize, n: usize) -> Result<Bytes, String> {
         let seg = &video.renditions[r].segments[n];
         if let Some(d) = &seg.data {
             return Ok(d.clone());
@@ -308,35 +335,97 @@ impl AppState {
             self.metrics.cache_hits.fetch_add(1, Relaxed);
             return Ok(d);
         }
-        let cell = {
+        let mut pending = {
             let mut b = self.building.lock().unwrap_or_else(|e| e.into_inner());
-            b.entry(seg.hash.clone()).or_default().clone()
-        };
-        let v = video.clone();
-        let result = cell
-            .get_or_init(|| async move {
-                self.metrics.cache_misses.fetch_add(1, Relaxed);
-                let built = tokio::task::spawn_blocking(move || v.renditions[r].build_segment(n))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("segment builder failed: {e}")));
-                match &built {
-                    Ok(d) => self
-                        .cache
-                        .insert(&seg.hash, d.clone(), video.renditions[r].bandwidth),
-                    Err(e) => {
-                        self.metrics.segment_build_errors.fetch_add(1, Relaxed);
-                        tracing::error!(video = %video.id, "{e}");
+            match b.get(&seg.hash) {
+                Some(p) => p.clone(),
+                None => {
+                    // Checked again under the lock: a build may have just finished.
+                    if let Some(d) = self.cache.get(&seg.hash) {
+                        self.metrics.cache_hits.fetch_add(1, Relaxed);
+                        return Ok(d);
                     }
+                    let (tx, rx) = watch::channel(None);
+                    b.insert(seg.hash.clone(), rx.clone());
+                    self.start_build(video.clone(), r, n, tx);
+                    rx
                 }
-                built
+            }
+        };
+        match pending.wait_for(Option::is_some).await {
+            Ok(done) => done.clone().unwrap_or_else(|| Err("segment build lost".into())),
+            Err(_) => Err("segment builder failed".into()),
+        }
+    }
+
+    fn start_build(
+        self: &Arc<Self>,
+        video: Arc<Video>,
+        r: usize,
+        n: usize,
+        tx: watch::Sender<Option<Result<Bytes, String>>>,
+    ) {
+        self.metrics.cache_misses.fetch_add(1, Relaxed);
+        let len = video.renditions[r].segments[n].len;
+        self.building_bytes.fetch_add(len, Relaxed);
+        self.fit_cache();
+        // Removes the map entry and the byte count however the task ends.
+        let mut guard = BuildGuard {
+            state: self.clone(),
+            hash: video.renditions[r].segments[n].hash.clone(),
+            len,
+        };
+        tokio::spawn(async move {
+            let state = guard.state.clone();
+            let slot = state.build_slots.clone().acquire_owned().await;
+            let v = video.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                v.renditions[r].build_segment(n)
             })
             .await
-            .clone();
-        let mut b = self.building.lock().unwrap_or_else(|e| e.into_inner());
-        if b.get(&seg.hash).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
-            b.remove(&seg.hash);
+            .unwrap_or_else(|e| Err(format!("segment builder failed: {e}")));
+            // Built bytes now either enter the cache or are dropped.
+            guard.release_bytes();
+            match &built {
+                Ok(d) => state
+                    .cache
+                    .insert(&guard.hash, d.clone(), video.renditions[r].bandwidth),
+                Err(e) => {
+                    state.metrics.segment_build_errors.fetch_add(1, Relaxed);
+                    tracing::error!(video = %video.id, "{e}");
+                }
+            }
+            drop(guard);
+            let _ = tx.send(Some(built));
+        });
+    }
+}
+
+struct BuildGuard {
+    state: Arc<AppState>,
+    hash: String,
+    len: usize,
+}
+
+impl BuildGuard {
+    fn release_bytes(&mut self) {
+        self.state.building_bytes.fetch_sub(self.len, Relaxed);
+        self.len = 0;
+        self.state.fit_cache();
+    }
+}
+
+impl Drop for BuildGuard {
+    fn drop(&mut self) {
+        self.state
+            .building
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.hash);
+        if self.len > 0 {
+            self.release_bytes();
         }
-        result
     }
 }
 
@@ -989,6 +1078,42 @@ mod tests {
             let (s, _, b) = t.await.unwrap();
             assert_eq!((s, b), (StatusCode::OK, data.clone()));
         }
+        assert_eq!(state.metrics.cache_misses.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_build_finishes_once_and_cleans_up() {
+        let state = state_with(
+            Residency::Lazy,
+            Options {
+                memory: Resolved {
+                    bytes: Some(u64::MAX / 2),
+                    source: "config",
+                },
+                ..Options::default()
+            },
+        );
+        let video = state.library().videos["demo"].clone();
+        // Every waiter goes away at once.
+        let waiter = tokio::spawn({
+            let (s, v) = (state.clone(), video.clone());
+            async move { s.segment(&v, 0, 1).await }
+        });
+        tokio::task::yield_now().await;
+        waiter.abort();
+        let hash = video.renditions[0].segments[1].hash.clone();
+        let mut waited = 0;
+        while state.cache.get(&hash).is_none() && waited < 200 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        assert!(
+            state.cache.get(&hash).is_some(),
+            "the build went on and filled the cache"
+        );
+        assert!(state.building.lock().unwrap().is_empty());
+        assert_eq!(state.building_bytes.load(Relaxed), 0);
+        state.segment(&video, 0, 1).await.unwrap();
         assert_eq!(state.metrics.cache_misses.load(Relaxed), 1);
     }
 

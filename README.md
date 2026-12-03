@@ -169,7 +169,11 @@ allocator.
   playback starts at once. The cache counts how often each segment is asked for (counts halve
   over time); the least asked-for go first, and among equally cold ones the highest bitrate, then
   the least recent. A newcomer colder than what it would replace is not admitted. Concurrent
-  requests for a segment being built wait for one build
+  requests for a segment being built wait for one build, which finishes and fills the cache even
+  if every request for it gives up. Builds run at most one per CPU at a time; the segments being
+  built count against the budget (`seseragi_memory_bytes{part="building"}`). Not counted: bytes
+  of a segment that left the cache while a response still sends them, and request buffers (the
+  20% headroom covers these)
 - On Linux with cgroup v2, `memory.pressure` (PSI `some avg10` ≥ 10%) or a new `high` event in
   `memory.events` lowers the effective limit by 10% (down to half), checked every 5 s; it recovers
   by 5% per calm minute. `seseragi_memory_effective_limit_bytes` and `seseragi_memory_pressure`
@@ -237,7 +241,7 @@ or the resident set has been above 95% of the effective limit for three checks i
 | `seseragi_response_bytes_total{kind}` | Body bytes sent |
 | `seseragi_segment_cache_hits_total`, `_misses_total`, `_evictions_total`, `_rejected_total`, `_entries`, `_hit_ratio` | Segment cache |
 | `seseragi_segment_build_errors_total` | Segments that could not be rebuilt (file changed in place) |
-| `seseragi_memory_bytes{part}` | Bytes held: playlist, init, segment (resident) and cache |
+| `seseragi_memory_bytes{part}` | Bytes held: playlist, init, segment (resident), cache, and building (segments being built on request) |
 | `seseragi_memory_limit_bytes`, `seseragi_memory_effective_limit_bytes`, `seseragi_memory_limit_info{source}`, `seseragi_memory_pressure` | Limit, limit in force, its source, pressure |
 | `seseragi_resident_set_bytes`, `seseragi_resident_set_peak_bytes` | Process RSS and its peak |
 | `seseragi_library_builds_total`, `seseragi_library_build_seconds_total`, `seseragi_library_last_build_seconds` | Library builds |

@@ -50,6 +50,8 @@ pub struct Gauges {
     pub resident_init: usize,
     pub resident_segment: usize,
     pub cache_bytes: usize,
+    /// Segments being built on request right now (not yet in the cache).
+    pub building_bytes: usize,
     pub cache_entries: usize,
     pub cache_evictions: u64,
     pub cache_rejected: u64,
@@ -148,12 +150,13 @@ impl Metrics {
             &mut out,
             "seseragi_memory_bytes",
             "gauge",
-            "Media bytes held, by part: playlists, init and segments resident, and the segment cache.",
+            "Media bytes held, by part: playlists, init and segments resident, the segment cache, and segments being built.",
             [
                 ("playlist", g.resident_playlist),
                 ("init", g.resident_init),
                 ("segment", g.resident_segment),
                 ("cache", g.cache_bytes),
+                ("building", g.building_bytes),
             ]
             .map(|(k, v)| (format!("{{part=\"{k}\"}}"), v.to_string())),
         );
