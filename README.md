@@ -10,7 +10,7 @@ seseragi never encodes or decodes video. It reads the MP4 boxes and sample table
 the same compressed samples into fragments. It does not call or bundle ffmpeg or any codec
 library: you prepare the renditions with whatever tool you like.
 
-Status: early development (milestone 1). Not yet published.
+Status: early development (milestone 3). Not yet published.
 
 ## Goals and non-goals
 
@@ -80,30 +80,176 @@ See `examples/config.example.toml`. The URL name of a rendition is its file stem
 
 ```sh
 seseragi config.toml               # RUST_LOG=debug for more detail
+seseragi --memory-limit 800M config.toml
 ```
 
 ## URLs
 
 | URL | Content | Cache-Control |
 |---|---|---|
-| `/v/{id}/master.m3u8` | Variant list: BANDWIDTH (peak, measured from segments), AVERAGE-BANDWIDTH, RESOLUTION, FRAME-RATE, CODECS | `public, max-age=60` |
+| `/v/{id}/master.m3u8` | Variant list, narrowed per device (below): BANDWIDTH (peak, measured from segments), AVERAGE-BANDWIDTH, RESOLUTION, FRAME-RATE, CODECS | `public, max-age=60` |
 | `/v/{id}/{rendition}/media.m3u8` | VOD media playlist (EXT-X-MAP, ENDLIST) | `public, max-age=60` |
 | `/v/{id}/{rendition}/init.{hash}.mp4` | CMAF init segment | `public, max-age=31536000, immutable` |
 | `/v/{id}/{rendition}/{n}.{hash}.m4s` | CMAF media segment | `public, max-age=31536000, immutable` |
-| `/healthz` | `ok` | `no-store` |
+| `/healthz` | `ok`, or 503 `degraded: <reasons>` | `no-store` |
+| `/metrics` | Prometheus text format (`metrics = false` to turn off) | `no-store` |
 
 - `{hash}` is derived from the content, so replaced media gets new URLs
 - `{id}` and `{rendition}` are only looked up among configured names; no URL part is ever used to
   build a filesystem path
-- ETag (strong, from the content hash), `If-None-Match` (304) and HEAD are supported. Range
-  requests are not (segments are small; planned)
+- ETag (strong, from the content hash), `If-None-Match` (304) and HEAD are supported
+- Init and media segments answer single byte ranges (`Range: bytes=…`, 206, `If-Range`; 416 when
+  out of range) and send `Accept-Ranges: bytes`. A request with several ranges gets the whole body
 - Responses carry `Access-Control-Allow-Origin: *` so players on other origins can fetch them
+
+Put only `/v/` behind the public proxy; keep `/metrics` and `/healthz` internal.
+
+## Fitting the device
+
+The player adapts to the connection segment by segment. seseragi only removes renditions from the
+master playlist that the device cannot use or asked not to get:
+
+| Request | Master playlist lists |
+|---|---|
+| no hints | every rendition |
+| `?max=720` | renditions at most 720 px tall |
+| `Save-Data: on` | renditions at most 480 px tall |
+| `Sec-CH-Viewport-Width` × `Sec-CH-DPR` (DPR 1 if absent) | renditions no wider than that many device pixels, plus the next width up |
+
+- Rules apply in that order and combine. Each keeps at least the smallest size, so a list is never empty
+- Rules select sizes, not files: every codec of a kept size stays (AV1 and H.264 alike)
+- Example: 390 CSS px at DPR 3 = 1170 px: 480p and the 720p renditions are listed, 1080p is not
+- Master playlists carry `Vary: Save-Data, Sec-CH-Viewport-Width, Sec-CH-DPR` and
+  `Accept-CH: Sec-CH-Viewport-Width, Sec-CH-DPR` (`client_hints = false` to drop the latter).
+  Media playlists and segments are the same for everyone and carry no `Vary`
+- Browsers send Client Hints only after the page's own response asks for them (Chromium only;
+  Safari and Firefox do not send them). Send `Accept-CH: Sec-CH-Viewport-Width, Sec-CH-DPR` with
+  the HTML page; if the video is on another origin, also delegate them, e.g.
+  `Permissions-Policy: ch-viewport-width=(self "https://video.example.com"), ch-dpr=(self "https://video.example.com")`
+- The legacy `Viewport-Width` and `DPR` headers are not read: current browsers send them only when
+  asked, and they would have to join `Vary` and every cache key
+
+A caching proxy must key master playlists on the same headers. nginx:
+
+```nginx
+location ~ ^/v/[^/]+/master\.m3u8$ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_cache video;
+    proxy_cache_key "$scheme$host$request_uri|$http_save_data|$http_sec_ch_viewport_width|$http_sec_ch_dpr";
+}
+location /v/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_cache video;            # segments: one entry each, cached for a year
+}
+```
 
 ## Memory
 
-All segments are built at startup and kept in memory as shared `bytes::Bytes`; serving a request
-clones a reference, not the data. Memory use is about the total size of the rendition files.
-While a video loads, its source files are in memory too.
+The memory limit comes from, highest first: `--memory-limit`, `SESERAGI_MEMORY_LIMIT`, then
+`memory_limit` in the config. Each takes a size (`800M`, `1G`, `1.5GiB`, plain bytes; K/M/G are
+powers of 1000, KiB/MiB/GiB of 1024), `auto` (the default) or `off`.
+
+| `auto` finds | Limit |
+|---|---|
+| a cgroup memory limit (v2 `memory.max` of the process's cgroup or an ancestor, else v1 `memory.limit_in_bytes`; `max` and huge values mean none) | 70% of it |
+| no cgroup limit | 25% of physical memory (`/proc/meminfo` MemTotal; on macOS `sysctl -n hw.memsize`) |
+| neither readable | 512 MiB |
+
+The limit and its source are logged at startup and on every reload, and exported as
+`seseragi_memory_limit_bytes` and `seseragi_memory_limit_info{source=…}`.
+
+Media gets 80% of the limit; the rest is headroom for request buffers, sample tables and the
+allocator.
+
+- If the rendition files of all videos fit in that budget, every segment is built at load and
+  stays in memory as shared `bytes::Bytes` (one copy; serving a request clones a reference).
+  Only `moov` is read whole; sample bytes are read with positioned reads straight into segments
+- Otherwise segments are built on request from the open file and kept in a cache bounded by the
+  budget. Playlists, init segments and the first 8 s of every rendition always stay resident, so
+  playback starts at once. The cache counts how often each segment is asked for (counts halve
+  over time); the least asked-for go first, and among equally cold ones the highest bitrate, then
+  the least recent. A newcomer colder than what it would replace is not admitted. Concurrent
+  requests for a segment being built wait for one build
+- On Linux with cgroup v2, `memory.pressure` (PSI `some avg10` ≥ 10%) or a new `high` event in
+  `memory.events` lowers the effective limit by 10% (down to half), checked every 5 s; it recovers
+  by 5% per calm minute. `seseragi_memory_effective_limit_bytes` and `seseragi_memory_pressure`
+  show it. Elsewhere this does nothing
+- Allocators: the system allocator keeps freed memory longer. Measured on macOS with a 100 MB limit
+  after cache churn and 20 s idle: RSS 153 MiB with the system allocator, 88 MiB with
+  `--features mimalloc`, 79 MiB with `--features jemalloc` (cache and resident data: 76 MiB).
+  `jemalloc` is recommended for production builds
+
+systemd and Docker set a cgroup limit that `auto` picks up:
+
+```ini
+# /etc/systemd/system/seseragi.service
+[Service]
+ExecStart=/usr/local/bin/seseragi /etc/seseragi/config.toml
+MemoryMax=1G            # auto: 700 MB for seseragi
+ExecReload=/bin/kill -HUP $MAINPID
+```
+
+```sh
+docker run --memory 1g -v /srv/videos:/srv/videos:ro seseragi /srv/videos/config.toml
+```
+
+## Reload
+
+`SIGHUP`, or with `watch = true` a change of the config file or any rendition file (polled every
+`watch_interval_seconds`; a change counts once the files stayed the same for one more interval,
+so a file being copied is not read half-written), rebuilds the library in the background:
+
+- Videos are rebuilt one at a time and swapped in as each is ready. A video whose files have the
+  same size and modification time is kept; if only the times changed, a content hash decides. A
+  rendition whose file is unchanged keeps its segments (shared bytes), so replacing one rendition
+  costs memory for that rendition only
+- Requests in flight finish with the data they started with. The replaced version stays
+  reachable by its old hashed URLs for `keep_replaced_seconds` (default 600), without its segment
+  bytes (they are rebuilt from the old file on request), because a VOD player reads its media
+  playlist once
+- A video that fails to load keeps its previous version; a config that does not parse changes
+  nothing. Either is logged, counted in `seseragi_reloads_total{result="failure"}` and makes
+  `/healthz` report `degraded` until a reload succeeds
+- Replace files by renaming a finished file into place (`mv`), not by writing over them: the old
+  file stays readable through the open descriptor
+- `memory_limit` is re-read on reload; `listen`, connection limits, `client_hints`, `metrics` and
+  `keep_replaced_seconds` need a restart
+
+## Health and metrics
+
+`/healthz` answers 200 `ok`, or 503 `degraded: …` when no video is loaded, the last reload failed,
+or the resident set has been above 95% of the effective limit for three checks in a row (15 s).
+
+`/metrics` (Prometheus text format):
+
+| Metric | Meaning |
+|---|---|
+| `seseragi_requests_total{kind,status}` | Requests by kind (master, media, init, segment, other) and status |
+| `seseragi_response_bytes_total{kind}` | Body bytes sent |
+| `seseragi_segment_cache_hits_total`, `_misses_total`, `_evictions_total`, `_rejected_total`, `_entries`, `_hit_ratio` | Segment cache |
+| `seseragi_segment_build_errors_total` | Segments that could not be rebuilt (file changed in place) |
+| `seseragi_memory_bytes{part}` | Bytes held: playlist, init, segment (resident) and cache |
+| `seseragi_memory_limit_bytes`, `seseragi_memory_effective_limit_bytes`, `seseragi_memory_limit_info{source}`, `seseragi_memory_pressure` | Limit, limit in force, its source, pressure |
+| `seseragi_resident_set_bytes`, `seseragi_resident_set_peak_bytes` | Process RSS and its peak |
+| `seseragi_library_builds_total`, `seseragi_library_build_seconds_total`, `seseragi_library_last_build_seconds` | Library builds |
+| `seseragi_reloads_total{result}` | Reloads by result |
+| `seseragi_videos`, `seseragi_healthy` | Videos served; 1 when `/healthz` is ok |
+
+## Connections
+
+| Setting | Default | Effect |
+|---|---|---|
+| `max_connections` | 1024 | Open connections; more wait in the kernel backlog |
+| `idle_timeout_seconds` | 60 | A connection that neither reads nor writes this long is closed |
+| `max_concurrent_requests` | 256 | Requests handled at once; more wait |
+| `request_timeout_seconds` | 30 | A request not answered in time gets 503 |
+
+## Audio
+
+The audio edit list is applied: AAC priming (the first `media_time` samples) is trimmed, and an
+initial empty edit delays the audio. Video time 0 is the origin; audio is placed relative to it.
+When the edit falls inside an audio frame, that frame starts at 0, off by less than one frame
+(at most 21 ms for AAC at 48 kHz).
 
 ## Development
 
@@ -113,7 +259,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo deny check
 scripts/make-fixtures.sh            # regenerates tests/fixtures (needs ffmpeg; development only)
-cargo +nightly fuzz run load_mp4    # fuzz the MP4 loading path
+cargo +nightly fuzz run load_mp4 -s address   # fuzz the MP4 loading path
+cargo build --release --features jemalloc     # recommended allocator
 ```
 
 See CONTRIBUTING.md and SECURITY.md.

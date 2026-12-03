@@ -6,6 +6,25 @@ listen = "127.0.0.1:8080"
 # Base directory for relative rendition paths. Default: the directory of this file.
 media_dir = "/srv/videos"
 
+# Memory limit: a size ("800M", "1.5GiB", bytes), "auto" (default: 70% of the cgroup limit,
+# else 25% of physical memory) or "off". SESERAGI_MEMORY_LIMIT and --memory-limit override it.
+memory_limit = "auto"
+
+# Reload when the config or a rendition file changes (SIGHUP always reloads).
+watch = false
+watch_interval_seconds = 2
+# Old hashed URLs keep working this long after a replacement.
+keep_replaced_seconds = 600
+
+# Send Accept-CH with master playlists; serve /metrics.
+client_hints = true
+metrics = true
+
+max_connections = 1024
+idle_timeout_seconds = 60
+max_concurrent_requests = 256
+request_timeout_seconds = 30
+
 [[video]]
 # Appears in URLs: /v/hero/master.m3u8. Letters, digits, '-', '_' and '.'.
 id = "hero"
