@@ -1,8 +1,11 @@
-//! A TCP listener with a cap on open connections and an idle timeout per connection.
+//! A TCP listener with a cap on open connections and an idle timeout per connection, and the
+//! HTTP/1.1 server loop over it.
 //!
 //! Tower layers see requests, not connections, so the cap lives here: `accept` waits for a free
 //! slot (further clients wait in the kernel backlog). A connection that neither reads nor writes
-//! for the idle timeout is closed, which also ends slow or stalled clients.
+//! for the idle timeout is closed. The idle timer restarts on every byte, so it cannot stop a
+//! client that trickles a request header a byte at a time; [`serve`] adds an absolute deadline
+//! for each request header (hyper's `header_read_timeout`, driven by a Tokio timer).
 
 use std::io;
 use std::net::SocketAddr;
@@ -11,6 +14,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -141,6 +146,41 @@ impl AsyncWrite for LimitedStream {
     }
 }
 
+/// Serves `app` over HTTP/1.1 on `listener` until `shutdown` completes, then lets open requests
+/// finish. A request header not received in full within `header_timeout` of the server waiting
+/// for it closes the connection; this also bounds how long an unused keep-alive connection stays.
+pub async fn serve(
+    mut listener: LimitedListener,
+    app: axum::Router,
+    header_timeout: Duration,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    use axum::serve::Listener;
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .keep_alive(true);
+    tokio::pin!(shutdown);
+    loop {
+        let (io, _) = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = &mut shutdown => break,
+        };
+        let service = TowerToHyperService::new(app.clone());
+        let conn = builder.serve_connection(TokioIo::new(io), service);
+        let conn = graceful.watch(conn);
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::debug!("connection closed: {e}");
+            }
+        });
+    }
+    drop(listener);
+    graceful.shutdown().await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +211,75 @@ mod tests {
         s2.write_all(b"x").await.unwrap();
     }
 
+    async fn served(header: Duration, idle: Duration) -> SocketAddr {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let l = LimitedListener::new(tcp, 4, idle);
+        tokio::spawn(serve(l, app, header, std::future::pending()));
+        addr
+    }
+
+    /// Reads until the server closes the connection; Err if it stays open past `limit`.
+    async fn closed_within(c: &mut TcpStream, limit: Duration) -> Result<Vec<u8>, ()> {
+        let mut got = Vec::new();
+        tokio::time::timeout(limit, async {
+            let mut buf = [0u8; 1024];
+            loop {
+                match c.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await
+        .map_err(|_| ())?;
+        Ok(got)
+    }
+
+    #[tokio::test]
+    async fn a_trickling_header_is_cut_off() {
+        // The idle timeout alone (1 s) would never fire: a byte arrives every 100 ms.
+        let addr = served(Duration::from_millis(400), Duration::from_secs(1)).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+        let started = Instant::now();
+        let trickle = async {
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if c.write_all(b"X").await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), trickle).await.ok();
+        let closed = closed_within(&mut c, Duration::from_millis(500)).await;
+        assert!(closed.is_ok(), "still open after {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(2500));
+    }
+
+    #[tokio::test]
+    async fn a_prompt_request_is_answered_and_kept_alive() {
+        let addr = served(Duration::from_millis(300), Duration::from_secs(5)).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        for _ in 0..2 {
+            c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+            let mut buf = [0u8; 256];
+            let n = c.read(&mut buf).await.unwrap();
+            assert!(
+                buf[..n].starts_with(b"HTTP/1.1 200"),
+                "{:?}",
+                String::from_utf8_lossy(&buf[..n])
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // hyper starts the header clock when it waits for the next request, so a keep-alive
+        // connection left unused for the header timeout is closed too.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(closed_within(&mut c, Duration::from_millis(500)).await.is_ok());
+    }
+
+    /// Bodies being sent (and any other traffic) keep the idle timer from firing.
     #[tokio::test]
     async fn activity_keeps_a_connection_open() {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();

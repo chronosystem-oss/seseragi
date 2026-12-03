@@ -22,6 +22,7 @@ metrics = true
 
 max_connections = 1024
 idle_timeout_seconds = 60
+header_timeout_seconds = 10
 max_concurrent_requests = 256
 request_timeout_seconds = 30
 

@@ -250,8 +250,13 @@ or the resident set has been above 95% of the effective limit for three checks i
 |---|---|---|
 | `max_connections` | 1024 | Open connections; more wait in the kernel backlog |
 | `idle_timeout_seconds` | 60 | A connection that neither reads nor writes this long is closed |
+| `header_timeout_seconds` | 10 | A request header must arrive in full within this time, however slowly it trickles in; an unused keep-alive connection is closed after it too |
 | `max_concurrent_requests` | 256 | Requests handled at once; more wait |
 | `request_timeout_seconds` | 30 | A request not answered in time gets 503 |
+
+seseragi speaks HTTP/1.1 (plain); TLS and HTTP/2 to clients belong to the reverse proxy. A proxy
+that keeps upstream connections open should close them before `header_timeout_seconds` (nginx:
+`keepalive_timeout` in the `upstream` block).
 
 ## Audio
 

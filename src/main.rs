@@ -176,9 +176,8 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
             Duration::from_secs_f64(config.idle_timeout_seconds),
         );
         let app = seseragi::server::router_with_limits(state, limits);
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown())
-            .await?;
+        let header_timeout = Duration::from_secs_f64(config.header_timeout_seconds);
+        seseragi::net::serve(listener, app, header_timeout, shutdown()).await;
         Ok(ExitCode::SUCCESS)
     })
 }

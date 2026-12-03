@@ -36,6 +36,10 @@ pub struct Config {
     pub request_timeout_seconds: f64,
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_seconds: f64,
+    /// A request header must arrive in full within this time (also the longest an unused
+    /// keep-alive connection stays open).
+    #[serde(default = "default_header_timeout")]
+    pub header_timeout_seconds: f64,
     /// How long replaced media stays reachable by its old URLs after a reload.
     #[serde(default = "default_keep_replaced")]
     pub keep_replaced_seconds: f64,
@@ -138,6 +142,10 @@ fn default_idle_timeout() -> f64 {
     60.0
 }
 
+fn default_header_timeout() -> f64 {
+    10.0
+}
+
 fn default_keep_replaced() -> f64 {
     600.0
 }
@@ -192,6 +200,11 @@ impl Config {
             0.1..=3600.0,
         )?;
         secs(self.idle_timeout_seconds, "idle_timeout_seconds", 0.1..=86400.0)?;
+        secs(
+            self.header_timeout_seconds,
+            "header_timeout_seconds",
+            0.1..=3600.0,
+        )?;
         secs(
             self.keep_replaced_seconds,
             "keep_replaced_seconds",

@@ -30,9 +30,11 @@ mimalloc = { version = "0.1", optional = true, default-features = false }
 tikv-jemallocator = { version = "0.6", optional = true }
 anyhow = "1.0.105"
 arc-swap = "1.9.5"
-axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 bytes = "1.12.2"
 http-body = "1"
+hyper = { version = "1.9", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["http1", "server", "server-graceful", "service", "tokio"] }
 m3u8-rs = "6.0.1"
 mp4-atom = "0.17.1"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -47,4 +49,4 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util", "limit"] }
 http-body-util = "0.1"
-tokio = { version = "1.54.1", features = ["rt", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "io-util"] }
