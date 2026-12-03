@@ -47,20 +47,36 @@ pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String
     let limit = memlimit::resolve(setting, layer, &memlimit::Probe::default());
     tracing::info!(bytes = ?limit.bytes, source = limit.source, "memory limit");
     state.set_memory(limit);
-    let residency = library::residency_for(&plans, limit.bytes);
+    let mut lib = (*state.library()).clone();
+    let mut residency = library::residency_for(&plans, limit.bytes, &lib);
+    let budget = library::KeepBudget::new(limit.bytes);
 
     let sampler = RssSampler::start();
     let started = Instant::now();
-    let mut lib = (*state.library()).clone();
     let mut report = LoadReport::default();
     for plan in &plans {
+        if budget.overflowed() {
+            residency = library::Residency::Lazy;
+        }
         let old = lib.videos.get(&plan.id).cloned();
         let old_fp = lib.fingerprints.get(&plan.id).cloned();
         let previous = old.as_deref().zip(old_fp.as_ref());
-        match library::refresh(plan, residency, previous) {
-            Refresh::Unchanged => report.reused += 1,
+        // A video kept as it is still holds its segments: they count against the budget.
+        let kept = |v: &Option<Arc<library::Video>>| {
+            if let Some(v) = v
+                && v.residency == library::Residency::Prebuilt
+            {
+                budget.take(v.held_segment_bytes());
+            }
+        };
+        match library::refresh(plan, residency, previous, &budget) {
+            Refresh::Unchanged => {
+                kept(&old);
+                report.reused += 1;
+            }
             Refresh::SameContent(fp) => {
                 tracing::info!(id = %plan.id, "files touched but unchanged: not rebuilt");
+                kept(&old);
                 lib.fingerprints.insert(plan.id.clone(), fp);
                 report.reused += 1;
             }
@@ -82,6 +98,10 @@ pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String
     }
     lib.videos.retain(|id, _| plans.iter().any(|p| &p.id == id));
     lib.fingerprints.retain(|id, _| plans.iter().any(|p| &p.id == id));
+    if budget.overflowed() {
+        tracing::warn!("segments as built exceed the media budget: serving them lazily");
+        lib.demote();
+    }
     state.swap(lib);
     let peak = sampler.stop();
     state.metrics.library_built(started.elapsed());

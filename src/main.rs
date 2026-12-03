@@ -116,7 +116,7 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
             }
         }
         let total: usize = library.videos.values().map(|v| v.segment_bytes()).sum();
-        let residency = library::residency_for(&plans, limit);
+        let residency = library::residency_of(total as u64, limit);
         println!(
             "segments total {:.1} MiB: {}",
             total as f64 / 1048576.0,
@@ -132,9 +132,8 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
         });
     }
 
-    let residency = library::residency_for(&plans, limit);
     let started = std::time::Instant::now();
-    let (library, _) = Library::load(&plans, residency);
+    let (library, _, residency) = Library::load_within(&plans, limit);
     let state = AppState::new(
         library,
         Options {

@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -46,6 +48,45 @@ pub fn content_hash(data: &[u8]) -> String {
 pub enum Residency {
     Prebuilt,
     Lazy,
+}
+
+/// Bytes that prebuilt segments may still take, shared by every video of one load. A prebuilt
+/// load keeps a segment only while this lasts, so the decision rests on the segments as built,
+/// not on file sizes, and memory never goes past the budget on the way.
+#[derive(Debug)]
+pub struct KeepBudget {
+    left: AtomicU64,
+    overflowed: AtomicBool,
+}
+
+impl KeepBudget {
+    /// The media budget of `limit` (no limit: unbounded).
+    pub fn new(limit: Option<u64>) -> Self {
+        Self {
+            left: AtomicU64::new(limit.map_or(u64::MAX, media_budget)),
+            overflowed: AtomicBool::new(false),
+        }
+    }
+
+    /// Takes `n` bytes if they are left; otherwise records the overflow.
+    pub fn take(&self, n: u64) -> bool {
+        let mut left = self.left.load(Relaxed);
+        loop {
+            let Some(rest) = left.checked_sub(n) else {
+                self.overflowed.store(true, Relaxed);
+                return false;
+            };
+            match self.left.compare_exchange_weak(left, rest, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+    }
+
+    /// Whether some prebuilt segment did not fit: the load must be lazy.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed.load(Relaxed)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -249,7 +290,15 @@ pub enum Refresh {
 }
 
 /// Rebuilds one video unless its inputs are unchanged since `old`.
-pub fn refresh(plan: &VideoPlan, residency: Residency, old: Option<(&Video, &Fingerprint)>) -> Refresh {
+///
+/// A prebuilt build keeps segment bytes only while `budget` lasts; a video built after the
+/// budget ran out comes back lazy (see [`KeepBudget`]).
+pub fn refresh(
+    plan: &VideoPlan,
+    residency: Residency,
+    old: Option<(&Video, &Fingerprint)>,
+    budget: &KeepBudget,
+) -> Refresh {
     let mut fp = Fingerprint::of(plan);
     if let Some((v, old_fp)) = old
         && v.residency == residency
@@ -278,7 +327,7 @@ pub fn refresh(plan: &VideoPlan, residency: Residency, old: Option<(&Video, &Fin
         _ => Vec::new(),
     };
     let started = std::time::Instant::now();
-    match load_video_reusing(plan, residency, &reuse) {
+    match load_video_reusing(plan, residency, &reuse, budget) {
         Ok(v) => {
             fp.content = hash_files(plan).unwrap_or_default();
             tracing::info!(
@@ -344,6 +393,21 @@ impl Video {
     /// The same video without segment bytes: kept after a replacement so that old URLs still
     /// work, rebuilt on request from the old (still open) file.
     pub fn light(&self) -> Video {
+        self.keeping(|_| false)
+    }
+
+    /// The same video as a lazy one: only the segments within [`PINNED_SECONDS`] keep their bytes.
+    pub fn demoted(&self) -> Video {
+        self.keeping(|start| start < PINNED_SECONDS)
+    }
+
+    /// Bytes of every segment held in memory.
+    pub fn held_segment_bytes(&self) -> u64 {
+        self.resident_by_kind().2 as u64
+    }
+
+    /// A copy whose segments keep their bytes only where `keep(start time)` holds.
+    fn keeping(&self, keep: impl Fn(f64) -> bool) -> Video {
         let renditions = self
             .renditions
             .iter()
@@ -356,11 +420,10 @@ impl Video {
                 bandwidth: r.bandwidth,
                 average_bandwidth: r.average_bandwidth,
                 init: r.init.clone(),
-                segments: r
-                    .segments
-                    .iter()
-                    .map(|s| Segment {
-                        data: None,
+                segments: starts(&r.segments)
+                    .zip(&r.segments)
+                    .map(|(start, s)| Segment {
+                        data: s.data.clone().filter(|_| keep(start)),
                         ..s.clone()
                     })
                     .collect(),
@@ -375,6 +438,15 @@ impl Video {
             renditions,
         }
     }
+}
+
+/// Start time of each segment.
+fn starts(segments: &[Segment]) -> impl Iterator<Item = f64> + '_ {
+    segments.iter().scan(0.0, |t, s| {
+        let start = *t;
+        *t += s.duration;
+        Some(start)
+    })
 }
 
 #[derive(Debug, Default, Clone)]
@@ -395,10 +467,42 @@ pub struct LoadReport {
 impl Library {
     /// Loads every planned video; a video that fails is skipped and the reason logged.
     pub fn load(plans: &[VideoPlan], residency: Residency) -> (Self, LoadReport) {
+        Self::load_with(plans, residency, &KeepBudget::new(None))
+    }
+
+    /// Loads every planned video within the media budget of `limit`: prebuilt if the segments
+    /// as built fit, else lazy. Returns the residency chosen.
+    pub fn load_within(plans: &[VideoPlan], limit: Option<u64>) -> (Self, LoadReport, Residency) {
+        let budget = KeepBudget::new(limit);
+        let residency = residency_for(plans, limit, &Library::default());
+        let (mut lib, report) = Self::load_with(plans, residency, &budget);
+        if residency == Residency::Prebuilt && budget.overflowed() {
+            tracing::warn!("segments as built exceed the media budget: serving them lazily");
+            lib.demote();
+            return (lib, report, Residency::Lazy);
+        }
+        (lib, report, residency)
+    }
+
+    /// Makes every video lazy (see [`Video::demoted`]).
+    pub fn demote(&mut self) {
+        for v in self.videos.values_mut() {
+            if v.residency == Residency::Prebuilt {
+                *v = Arc::new(v.demoted());
+            }
+        }
+    }
+
+    fn load_with(plans: &[VideoPlan], residency: Residency, budget: &KeepBudget) -> (Self, LoadReport) {
         let mut lib = Library::default();
         let mut report = LoadReport::default();
+        let mut residency = residency;
         for plan in plans {
-            match refresh(plan, residency, None) {
+            if budget.overflowed() {
+                // The rest would not be kept anyway.
+                residency = Residency::Lazy;
+            }
+            match refresh(plan, residency, None, budget) {
                 Refresh::Built(v, fp) => {
                     lib.videos.insert(plan.id.clone(), Arc::new(*v));
                     lib.fingerprints.insert(plan.id.clone(), fp);
@@ -428,18 +532,34 @@ pub fn media_budget(limit: u64) -> u64 {
 /// Segments of a lazy video that start before this stay resident, so playback starts at once.
 pub const PINNED_SECONDS: f64 = 8.0;
 
-/// Prebuilt unless the rendition files add up to more than the media budget of `limit`
-/// (segments are about as large as the files).
-pub fn residency_for(plans: &[VideoPlan], limit: Option<u64>) -> Residency {
-    let total: u64 = plans.iter().map(|p| Fingerprint::of(p).total_len()).sum();
+/// A first guess before building: prebuilt unless the segments add up to more than the media
+/// budget of `limit`. Segment sizes come from `known` for videos whose files are unchanged, else
+/// from the file sizes (segments are about as large as the files). A prebuilt load is still
+/// bounded by a [`KeepBudget`] and turns lazy if the segments as built do not fit.
+pub fn residency_for(plans: &[VideoPlan], limit: Option<u64>, known: &Library) -> Residency {
+    let total: u64 = plans
+        .iter()
+        .map(|p| {
+            let fp = Fingerprint::of(p);
+            match (known.videos.get(&p.id), known.fingerprints.get(&p.id)) {
+                (Some(v), Some(old)) if fp.same_stamps(old) => v.segment_bytes() as u64,
+                _ => fp.total_len(),
+            }
+        })
+        .sum();
+    residency_of(total, limit)
+}
+
+/// Prebuilt if `segment_bytes` fit in the media budget of `limit`.
+pub fn residency_of(segment_bytes: u64, limit: Option<u64>) -> Residency {
     match limit {
-        Some(l) if total > media_budget(l) => Residency::Lazy,
+        Some(l) if segment_bytes > media_budget(l) => Residency::Lazy,
         _ => Residency::Prebuilt,
     }
 }
 
 pub fn load_video(plan: &VideoPlan, residency: Residency) -> Result<Video, String> {
-    load_video_reusing(plan, residency, &[])
+    load_video_reusing(plan, residency, &[], &KeepBudget::new(None))
 }
 
 /// Like [`load_video`]; `reuse[i]`, if set, is the previous build of rendition `i` from the same
@@ -448,6 +568,7 @@ pub fn load_video_reusing(
     plan: &VideoPlan,
     residency: Residency,
     reuse: &[Option<&Rendition>],
+    budget: &KeepBudget,
 ) -> Result<Video, String> {
     // Parse renditions in parallel; only `moov` is read here.
     type Opened = Result<(Source, Arc<dyn ReadAt>), String>;
@@ -471,7 +592,15 @@ pub fn load_video_reusing(
     });
     let sources = sources.into_iter().collect::<Result<Vec<_>, _>>()?;
     let names: Vec<&str> = plan.renditions.iter().map(|(n, _)| n.as_str()).collect();
-    build_video_reusing(&plan.id, plan.segment_seconds, &names, sources, residency, reuse)
+    build_video_reusing(
+        &plan.id,
+        plan.segment_seconds,
+        &names,
+        sources,
+        residency,
+        reuse,
+        budget,
+    )
 }
 
 pub fn build_video(
@@ -481,7 +610,7 @@ pub fn build_video(
     sources: Vec<(Source, Arc<dyn ReadAt>)>,
     residency: Residency,
 ) -> Result<Video, String> {
-    build_video_reusing(id, target, names, sources, residency, &[])
+    build_video_reusing(id, target, names, sources, residency, &[], &KeepBudget::new(None))
 }
 
 fn build_video_reusing(
@@ -491,6 +620,7 @@ fn build_video_reusing(
     sources: Vec<(Source, Arc<dyn ReadAt>)>,
     residency: Residency,
     reuse: &[Option<&Rendition>],
+    budget: &KeepBudget,
 ) -> Result<Video, String> {
     let with_audio = sources.iter().filter(|s| s.0.audio.is_some()).count();
     if with_audio != 0 && with_audio != sources.len() {
@@ -507,7 +637,7 @@ fn build_video_reusing(
             .enumerate()
             .map(|(i, (((src, reader), name), starts))| {
                 let old = reuse.get(i).copied().flatten();
-                s.spawn(move || build_rendition(name, src, reader, starts, residency, old))
+                s.spawn(move || build_rendition(name, src, reader, starts, residency, old, budget))
             })
             .collect();
         handles
@@ -519,12 +649,16 @@ fn build_video_reusing(
     .collect::<Result<_, _>>()?;
 
     let master = Asset::new(master_playlist(renditions.iter()));
-    Ok(Video {
+    let video = Video {
         id: id.to_string(),
         renditions,
         master,
         residency,
-    })
+    };
+    if residency == Residency::Prebuilt && budget.overflowed() {
+        return Ok(video.demoted());
+    }
+    Ok(video)
 }
 
 fn segment_bytes(
@@ -557,6 +691,7 @@ fn build_rendition(
     starts: &[usize],
     residency: Residency,
     old: Option<&Rendition>,
+    budget: &KeepBudget,
 ) -> Result<Rendition, String> {
     let v = &src.video;
     let total = v.duration_seconds();
@@ -599,6 +734,15 @@ fn build_rendition(
         && old.name == name
         && old.parts.recipes == recipes
     {
+        if residency == Residency::Prebuilt {
+            let held: usize = old
+                .segments
+                .iter()
+                .filter_map(|s| s.data.as_ref())
+                .map(Bytes::len)
+                .sum();
+            budget.take(held as u64);
+        }
         return Ok(old.clone());
     }
     let frame_rate = (v.samples.len() as f64 / total.max(1e-3) * 1000.0).round() / 1000.0;
@@ -621,10 +765,14 @@ fn build_rendition(
     let mut segments = Vec::with_capacity(recipes.len());
     let mut start_time = 0.0;
     for (k, recipe) in recipes.iter().enumerate() {
-        let keep = residency == Residency::Prebuilt || start_time < PINNED_SECONDS;
+        let pinned = start_time < PINNED_SECONDS;
         start_time += durations[k];
         let bytes = segment_bytes(reader.as_ref(), &video, audio.as_ref(), recipe, k)
             .map_err(|e| format!("{name}: segment {k}: {e}"))?;
+        let keep = match residency {
+            Residency::Prebuilt => budget.take(bytes.len() as u64) || pinned,
+            Residency::Lazy => pinned,
+        };
         segments.push(Segment {
             hash: content_hash(&bytes),
             len: bytes.len(),
@@ -911,6 +1059,60 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert!(e.contains("time 0"), "{e}");
+    }
+
+    #[test]
+    fn prebuilt_load_turns_lazy_when_built_segments_exceed_the_budget() {
+        let files = ["aligned-360-h264.mp4", "aligned-180-h264.mp4"];
+        let sources = || {
+            files
+                .iter()
+                .map(|f| {
+                    let data = fixture(f);
+                    (
+                        source::parse(data.clone()).unwrap(),
+                        Arc::new(data) as Arc<dyn ReadAt>,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let names = ["a", "b"];
+        let full = build_video("d", 2.0, &names, sources(), Residency::Prebuilt).unwrap();
+        let total = full.segment_bytes() as u64;
+
+        // Room for every segment: prebuilt.
+        let budget = KeepBudget::new(Some(total * 5 / 4 + 10));
+        let v = build_video_reusing("d", 2.0, &names, sources(), Residency::Prebuilt, &[], &budget).unwrap();
+        assert!(!budget.overflowed());
+        assert_eq!(v.residency, Residency::Prebuilt);
+
+        // One byte short: the same load comes back lazy (the fixtures lie within the pinned start,
+        // so their bytes stay).
+        let budget = KeepBudget::new(Some(total * 5 / 4 - 5));
+        let v = build_video_reusing("d", 2.0, &names, sources(), Residency::Prebuilt, &[], &budget).unwrap();
+        assert!(budget.overflowed());
+        assert_eq!(v.residency, Residency::Lazy);
+        assert_eq!(v.held_segment_bytes(), total);
+    }
+
+    #[test]
+    fn demoted_keeps_only_the_pinned_start() {
+        let v = video("d", &["aligned-180-h264.mp4"], 2.0).unwrap();
+        let mut long = v.renditions[0].clone();
+        // Pretend each segment is 3 s long: segments starting at 0, 3, 6 s are pinned, 9 s is not.
+        long.segments.iter_mut().for_each(|s| s.duration = 3.0);
+        let v = Video {
+            renditions: vec![long],
+            ..v
+        };
+        let d = v.demoted();
+        let kept: Vec<bool> = d.renditions[0]
+            .segments
+            .iter()
+            .map(|s| s.data.is_some())
+            .collect();
+        assert_eq!(kept, [true, true, true, false]);
+        assert_eq!(d.residency, Residency::Lazy);
     }
 
     #[test]
