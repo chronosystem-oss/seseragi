@@ -362,14 +362,39 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 /// [`router`] with a request timeout and a cap on requests handled at once.
 pub fn router_with_limits(state: Arc<AppState>, limits: Limits) -> Router {
-    router(state)
-        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+    with_limits(router(state), limits)
+}
+
+/// One cap on requests handled at once, shared by every route (a tower concurrency layer added
+/// with `Router::layer` would get a semaphore per route), and a timeout that also covers the wait
+/// for a slot: a request not answered within `request_timeout` gets 503.
+pub fn with_limits(router: Router, limits: Limits) -> Router {
+    let gate = Arc::new(Gate {
+        slots: tokio::sync::Semaphore::new(limits.max_concurrent_requests.max(1)),
+        timeout: limits.request_timeout,
+    });
+    router.layer(middleware::from_fn_with_state(gate, limit))
+}
+
+struct Gate {
+    slots: tokio::sync::Semaphore,
+    timeout: Duration,
+}
+
+async fn limit(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+    let run = async {
+        let _slot = gate.slots.acquire().await.expect("never closed");
+        next.run(req).await
+    };
+    match tokio::time::timeout(gate.timeout, run).await {
+        Ok(res) => res,
+        Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            limits.request_timeout,
-        ))
-        .layer(tower::limit::ConcurrencyLimitLayer::new(
-            limits.max_concurrent_requests,
-        ))
+            [(header::CACHE_CONTROL, "no-store"), (header::RETRY_AFTER, "2")],
+            "busy\n",
+        )
+            .into_response(),
+    }
 }
 
 fn kind_of(path: &str) -> Kind {
@@ -1062,6 +1087,61 @@ mod tests {
         assert_eq!(call(&app, "GET", &seg, None).await.0, StatusCode::NOT_FOUND);
         let g = state.gauges();
         assert_eq!(g.resident_playlist + g.resident_init + g.resident_segment, 0);
+    }
+
+    #[tokio::test]
+    async fn routes_share_one_cap_and_the_wait_counts_toward_the_timeout() {
+        let routes = Router::new()
+            .route(
+                "/a",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    "a"
+                }),
+            )
+            .route("/b", get(|| async { "b" }));
+        let limited = |n| {
+            with_limits(
+                routes.clone(),
+                Limits {
+                    max_concurrent_requests: n,
+                    request_timeout: Duration::from_millis(300),
+                },
+            )
+        };
+        let start_a = |app: &Router| {
+            let app = app.clone();
+            tokio::spawn(async move { call(&app, "GET", "/a", None).await.0 })
+        };
+        // One slot: /b waits for /a, which is on another route.
+        let app = limited(1);
+        let a = start_a(&app);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        assert_eq!(call(&app, "GET", "/b", None).await.0, StatusCode::OK);
+        assert!(
+            started.elapsed() >= Duration::from_millis(120),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(a.await.unwrap(), StatusCode::OK);
+
+        // Waiting 150 ms and running 200 ms passes the 300 ms timeout: 503.
+        let a = start_a(&app);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (s, h, _) = call(&app, "GET", "/a", None).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(h[header::CACHE_CONTROL], "no-store");
+        assert_eq!(a.await.unwrap(), StatusCode::OK);
+
+        // Two slots: /b does not wait.
+        let app = limited(2);
+        let a = start_a(&app);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        assert_eq!(call(&app, "GET", "/b", None).await.0, StatusCode::OK);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(a.await.unwrap(), StatusCode::OK);
     }
 
     #[tokio::test]
