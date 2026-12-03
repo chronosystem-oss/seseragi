@@ -174,10 +174,19 @@ allocator.
   `memory.events` lowers the effective limit by 10% (down to half), checked every 5 s; it recovers
   by 5% per calm minute. `seseragi_memory_effective_limit_bytes` and `seseragi_memory_pressure`
   show it. Elsewhere this does nothing
-- Allocators: the system allocator keeps freed memory longer. Measured on macOS with a 100 MB limit
-  after cache churn and 20 s idle: RSS 153 MiB with the system allocator, 88 MiB with
-  `--features mimalloc`, 79 MiB with `--features jemalloc` (cache and resident data: 76 MiB).
-  `jemalloc` is recommended for production builds
+- Allocators: the default build uses Rust's default, the system allocator (glibc `malloc` on
+  Linux), and needs no C toolchain. Two alternatives can be chosen at build time:
+
+  | Build | Allocator | Notes |
+  |---|---|---|
+  | `cargo build --release` | system `malloc` (default) | On glibc, `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072` return freed memory to the OS sooner |
+  | `--features mimalloc` | mimalloc (MIT) | Builds bundled C code |
+  | `--features jemalloc` | jemalloc via tikv-jemallocator | Builds bundled C code |
+
+  The system allocator keeps freed memory longer. Measured on macOS with a 100 MB limit after
+  cache churn and 20 s idle: RSS 153 MiB with the system allocator, 88 MiB with mimalloc, 79 MiB
+  with jemalloc (cache and resident data: 76 MiB). With a cgroup limit the kernel reclaims under
+  pressure either way; pick an alternative only if RSS matters more than a plain build
 
 systemd and Docker set a cgroup limit that `auto` picks up:
 
@@ -260,7 +269,8 @@ cargo clippy --all-targets -- -D warnings
 cargo deny check
 scripts/make-fixtures.sh            # regenerates tests/fixtures (needs ffmpeg; development only)
 cargo +nightly fuzz run load_mp4 -s address   # fuzz the MP4 loading path
-cargo build --release --features jemalloc     # recommended allocator
+cargo build --release                         # system malloc (default)
+cargo build --release --features mimalloc    # or --features jemalloc
 ```
 
 See CONTRIBUTING.md and SECURITY.md.

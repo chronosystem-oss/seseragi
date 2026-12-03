@@ -21,7 +21,7 @@ codegen-units = 1
 strip = "symbols"
 
 [features]
-# Alternative global allocators (they return freed memory to the OS more readily).
+# Optional global allocators; the default is the system allocator (glibc malloc on Linux).
 mimalloc = ["dep:mimalloc"]
 jemalloc = ["dep:tikv-jemallocator"]
 
