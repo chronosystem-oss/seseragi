@@ -108,6 +108,7 @@ fn run(path: &std::path::Path, check: bool) -> anyhow::Result<ExitCode> {
             client_hints: config.client_hints,
             metrics: config.metrics,
             memory_limit: limit,
+            keep_replaced: Duration::from_secs_f64(config.keep_replaced_seconds),
         },
     );
     state.metrics.library_built(started.elapsed());
@@ -126,6 +127,14 @@ fn run(path: &std::path::Path, check: bool) -> anyhow::Result<ExitCode> {
             ?residency,
             "listening"
         );
+        let expiring = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                expiring.expire_retired();
+            }
+        });
         let trigger = Arc::new(Notify::new());
         tokio::spawn(reload::run(state.clone(), config_path.clone(), trigger.clone()));
         #[cfg(unix)]

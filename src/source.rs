@@ -24,6 +24,11 @@ pub trait ReadAt: Send + Sync {
     }
     /// Exactly `len` bytes at `offset`, or an error (never a short read).
     fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Bytes>;
+    /// Fills `buf` from `offset`, or fails.
+    fn read_into(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        buf.copy_from_slice(&self.read_at(offset, buf.len())?);
+        Ok(())
+    }
 }
 
 fn eof() -> std::io::Error {

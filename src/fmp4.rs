@@ -155,32 +155,23 @@ pub fn media_segment(file: &dyn ReadAt, sequence: u32, runs: &[Run<'_>]) -> Resu
     Ok(Bytes::from(out))
 }
 
-/// Copies the samples in order. Interleaved files keep a run's samples close together, so one
-/// read covers them; a run scattered across the file is read sample by sample.
+/// Copies the samples in order, straight from the file into `out`: one read per stretch of
+/// samples that lie back to back in the file (a chunk), no intermediate buffer.
 fn append_samples(out: &mut Vec<u8>, file: &dyn ReadAt, samples: &[Sample]) -> Result<(), String> {
-    let Some(start) = samples.iter().map(|s| s.offset).min() else {
-        return Ok(());
-    };
-    let end = samples
-        .iter()
-        .map(|s| s.offset + u64::from(s.size))
-        .max()
-        .unwrap_or(start);
-    let payload: u64 = samples.iter().map(|s| u64::from(s.size)).sum();
-    let read = |off: u64, len: u64| {
-        file.read_at(off, len as usize)
-            .map_err(|e| format!("cannot read {len} bytes at {off}: {e}"))
-    };
-    if end - start <= payload.saturating_mul(2).saturating_add(64 << 10) {
-        let span = read(start, end - start)?;
-        for s in samples {
-            let at = (s.offset - start) as usize;
-            out.extend_from_slice(&span[at..at + s.size as usize]);
+    let mut i = 0;
+    while i < samples.len() {
+        let start = samples[i].offset;
+        let mut end = start + u64::from(samples[i].size);
+        let mut j = i + 1;
+        while j < samples.len() && samples[j].offset == end {
+            end += u64::from(samples[j].size);
+            j += 1;
         }
-    } else {
-        for s in samples {
-            out.extend_from_slice(&read(s.offset, u64::from(s.size))?);
-        }
+        let at = out.len();
+        out.resize(at + (end - start) as usize, 0);
+        file.read_into(start, &mut out[at..])
+            .map_err(|e| format!("cannot read {} bytes at {start}: {e}", end - start))?;
+        i = j;
     }
     Ok(())
 }

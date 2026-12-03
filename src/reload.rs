@@ -28,8 +28,11 @@ pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String
     if config.memory_limit.map(|b| b.0) != state.options.memory_limit
         || config.client_hints != state.options.client_hints
         || config.metrics != state.options.metrics
+        || config.keep_replaced_seconds != state.options.keep_replaced.as_secs_f64()
     {
-        tracing::warn!("memory_limit, client_hints and metrics change only on restart");
+        tracing::warn!(
+            "memory_limit, client_hints, metrics and keep_replaced_seconds change only on restart"
+        );
     }
     let residency = library::residency_for(&plans, state.options.memory_limit);
     let started = Instant::now();

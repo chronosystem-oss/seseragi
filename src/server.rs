@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use axum::Router;
@@ -18,7 +18,7 @@ use http_body::Body as _;
 use tokio::sync::OnceCell;
 
 use crate::cache::SegmentCache;
-use crate::library::{Library, Video};
+use crate::library::{Library, Rendition, Video};
 use crate::metrics::{Gauges, Kind, Metrics};
 use crate::range::{self, ByteRange};
 use crate::select::{self, Hints};
@@ -36,6 +36,9 @@ pub struct Options {
     /// Serve `/metrics`.
     pub metrics: bool,
     pub memory_limit: Option<u64>,
+    /// How long a replaced version stays reachable by its hashed URLs, for players that loaded
+    /// its playlist before the replacement.
+    pub keep_replaced: Duration,
 }
 
 impl Default for Options {
@@ -44,6 +47,7 @@ impl Default for Options {
             client_hints: true,
             metrics: true,
             memory_limit: None,
+            keep_replaced: Duration::from_secs(600),
         }
     }
 }
@@ -58,6 +62,8 @@ pub struct AppState {
     pub metrics: Metrics,
     pub options: Options,
     building: Mutex<HashMap<String, Pending>>,
+    /// Replaced or removed versions, newest last, with the time they left service.
+    retired: Mutex<Vec<(Instant, Arc<Video>)>>,
 }
 
 impl AppState {
@@ -68,6 +74,7 @@ impl AppState {
             metrics: Metrics::default(),
             options,
             building: Mutex::default(),
+            retired: Mutex::default(),
         });
         state.swap(library);
         state
@@ -77,21 +84,50 @@ impl AppState {
         self.library.load_full()
     }
 
-    /// Puts `library` in service. The cache gets what the limit leaves after resident data.
+    /// Puts `library` in service. Versions it replaces stay reachable for `keep_replaced`.
     pub fn swap(&self, library: Library) {
-        let resident = library.resident_bytes() as u64;
-        let capacity = self
-            .options
-            .memory_limit
-            .map_or(0, |l| l.saturating_sub(resident));
-        if let Some(limit) = self.options.memory_limit
-            && resident > limit
+        let library = Arc::new(library);
+        let old = self.library.swap(library.clone());
+        let now = Instant::now();
         {
-            tracing::warn!(resident, limit, "resident data alone exceeds memory_limit");
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            for v in old.videos.values() {
+                if !library.videos.get(&v.id).is_some_and(|n| Arc::ptr_eq(n, v)) {
+                    retired.push((now, v.clone()));
+                }
+            }
         }
-        self.library.store(Arc::new(library));
-        self.cache
-            .set_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
+        self.expire_retired();
+    }
+
+    /// Drops replaced versions older than `keep_replaced` and resizes the cache to what the
+    /// memory limit leaves after resident data.
+    pub fn expire_retired(&self) {
+        let keep = self.options.keep_replaced;
+        self.retired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(t, _)| t.elapsed() < keep);
+        let resident = self.resident_bytes() as u64;
+        if let Some(limit) = self.options.memory_limit {
+            if resident > limit {
+                tracing::warn!(resident, limit, "resident data alone exceeds memory_limit");
+            }
+            let capacity = limit.saturating_sub(resident);
+            self.cache
+                .set_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        let retired: usize = self
+            .retired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, v)| v.resident_bytes())
+            .sum();
+        self.library().resident_bytes() + retired
     }
 
     pub fn gauges(&self) -> Gauges {
@@ -99,7 +135,7 @@ impl AppState {
         let c = self.cache.stats();
         Gauges {
             videos: lib.videos.len(),
-            resident_bytes: lib.resident_bytes(),
+            resident_bytes: self.resident_bytes(),
             cache_bytes: c.used,
             cache_entries: c.entries,
             cache_evictions: c.evictions,
@@ -109,6 +145,29 @@ impl AppState {
 
     fn video(&self, id: &str) -> Option<Arc<Video>> {
         self.library.load().videos.get(id).cloned()
+    }
+
+    /// The current version of a rendition if `wanted` accepts it, else the newest replaced
+    /// version that does (hashed URLs from an older playlist).
+    fn find(
+        &self,
+        id: &str,
+        rendition: &str,
+        wanted: impl Fn(&Rendition) -> bool,
+    ) -> Option<(Arc<Video>, usize)> {
+        let pick = |v: &Arc<Video>| {
+            let i = v.renditions.iter().position(|r| r.name == rendition)?;
+            wanted(&v.renditions[i]).then(|| (v.clone(), i))
+        };
+        if let Some(found) = self.video(id).as_ref().and_then(pick) {
+            return Some(found);
+        }
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        retired
+            .iter()
+            .rev()
+            .filter(|(t, v)| v.id == id && t.elapsed() < self.options.keep_replaced)
+            .find_map(|(_, v)| pick(v))
     }
 
     /// Segment bytes: prebuilt, cached, or built now (once, however many requests wait for it).
@@ -297,43 +356,50 @@ async fn rendition_file(
     Path((id, rendition, file)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(v) = state.video(&id) else {
-        return not_found();
-    };
-    let Some(ri) = v.renditions.iter().position(|r| r.name == rendition) else {
-        return not_found();
-    };
-    let r = &v.renditions[ri];
     match parse_file(&file) {
         Some(FileRequest::Media) => {
+            let Some((v, ri)) = state.video(&id).and_then(|v| {
+                let i = v.renditions.iter().position(|r| r.name == rendition)?;
+                Some((v, i))
+            }) else {
+                return not_found();
+            };
+            let r = &v.renditions[ri];
             let h = base_headers(&r.media.hash, SHORT);
             if not_modified(&headers, &r.media.hash) {
                 return (StatusCode::NOT_MODIFIED, h).into_response();
             }
             full(h, PLAYLIST, r.media.data.clone())
         }
-        Some(FileRequest::Init { hash }) if hash == r.init.hash => {
-            media_body(&headers, &r.init.hash, r.init.data.clone())
-        }
-        Some(FileRequest::Segment { n, hash }) => match r.segments.get(n) {
-            Some(s) if s.hash == hash => {
-                // Answer revalidation before building a lazy segment.
-                if not_modified(&headers, &s.hash) {
-                    return (StatusCode::NOT_MODIFIED, media_headers(&s.hash)).into_response();
-                }
-                match state.segment(&v, ri, n).await {
-                    Ok(data) => media_body(&headers, &s.hash, data),
-                    Err(_) => (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        [(header::CACHE_CONTROL, "no-store"), (header::RETRY_AFTER, "2")],
-                        "segment unavailable\n",
-                    )
-                        .into_response(),
-                }
+        Some(FileRequest::Init { hash }) => match state.find(&id, &rendition, |r| r.init.hash == hash) {
+            Some((v, ri)) => {
+                let init = &v.renditions[ri].init;
+                media_body(&headers, &init.hash, init.data.clone())
             }
-            _ => not_found(),
+            None => not_found(),
         },
-        _ => not_found(),
+        Some(FileRequest::Segment { n, hash }) => {
+            let found = state.find(&id, &rendition, |r| {
+                r.segments.get(n).is_some_and(|s| s.hash == hash)
+            });
+            let Some((v, ri)) = found else {
+                return not_found();
+            };
+            // Answer revalidation before building a lazy segment.
+            if not_modified(&headers, hash) {
+                return (StatusCode::NOT_MODIFIED, media_headers(hash)).into_response();
+            }
+            match state.segment(&v, ri, n).await {
+                Ok(data) => media_body(&headers, hash, data),
+                Err(_) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::CACHE_CONTROL, "no-store"), (header::RETRY_AFTER, "2")],
+                    "segment unavailable\n",
+                )
+                    .into_response(),
+            }
+        }
+        None => not_found(),
     }
 }
 
@@ -791,14 +857,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn swap_keeps_requests_on_their_video() {
+    async fn replaced_versions_stay_reachable_for_a_while() {
         let (app, state) = app();
-        let old = state.video("demo").unwrap();
         let (seg, data) = seg_url(&state, "aligned-180-h264", 0);
+        let old_master = call(&app, "GET", "/v/demo/master.m3u8", None).await.2;
+
+        // Replace the video with a different encode under the same rendition names.
+        let mut v = video_with(
+            "demo",
+            &["aligned-360-h264.mp4", "aligned-180-hevc.mp4"],
+            2.0,
+            Residency::Prebuilt,
+        )
+        .unwrap();
+        v.renditions[1].name = "aligned-180-h264".into();
+        let mut lib = Library::default();
+        lib.videos.insert("demo".into(), Arc::new(v));
+        state.swap(lib);
+        let (new_seg, new_data) = seg_url(&state, "aligned-180-h264", 0);
+        assert_ne!(new_seg, seg);
+
+        // Old URLs from an earlier playlist still work; playlists are the new version.
+        let (s, _, b) = call(&app, "GET", &seg, None).await;
+        assert_eq!((s, b), (StatusCode::OK, data));
+        let (s, _, b) = call(&app, "GET", &new_seg, None).await;
+        assert_eq!((s, b), (StatusCode::OK, new_data));
+        assert_ne!(call(&app, "GET", "/v/demo/master.m3u8", None).await.2, old_master);
+        assert!(state.gauges().resident_bytes > state.library().resident_bytes());
+
+        // Removed entirely: still reachable by hash.
         state.swap(Library::default());
-        // The old Arc still serves; new requests see the new library.
-        assert_eq!(old.renditions[1].segments[0].data.as_ref().unwrap(), &data);
-        let (s, _, _) = call(&app, "GET", &seg, None).await;
-        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "GET", &new_seg, None).await.0, StatusCode::OK);
+        assert_eq!(
+            call(&app, "GET", "/v/demo/master.m3u8", None).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_versions_are_dropped() {
+        let state = state_with(
+            Residency::Prebuilt,
+            Options {
+                keep_replaced: Duration::ZERO,
+                ..Options::default()
+            },
+        );
+        let app = router(state.clone());
+        let (seg, _) = seg_url(&state, "aligned-180-h264", 0);
+        state.swap(Library::default());
+        assert!(state.retired.lock().unwrap().is_empty());
+        assert_eq!(call(&app, "GET", &seg, None).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(state.gauges().resident_bytes, 0);
     }
 }

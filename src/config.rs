@@ -35,6 +35,9 @@ pub struct Config {
     pub request_timeout_seconds: f64,
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_seconds: f64,
+    /// How long replaced media stays reachable by its old URLs after a reload.
+    #[serde(default = "default_keep_replaced")]
+    pub keep_replaced_seconds: f64,
     #[serde(default, rename = "video")]
     pub videos: Vec<VideoConfig>,
 }
@@ -134,6 +137,10 @@ fn default_idle_timeout() -> f64 {
     60.0
 }
 
+fn default_keep_replaced() -> f64 {
+    600.0
+}
+
 /// A video with its renditions resolved to (URL name, file path).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoPlan {
@@ -184,6 +191,11 @@ impl Config {
             0.1..=3600.0,
         )?;
         secs(self.idle_timeout_seconds, "idle_timeout_seconds", 0.1..=86400.0)?;
+        secs(
+            self.keep_replaced_seconds,
+            "keep_replaced_seconds",
+            0.0..=604800.0,
+        )?;
         anyhow::ensure!(self.max_connections >= 1, "max_connections must be at least 1");
         anyhow::ensure!(
             self.max_concurrent_requests >= 1,
