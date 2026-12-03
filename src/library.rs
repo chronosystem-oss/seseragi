@@ -890,6 +890,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn crafted_keyframes_with_no_common_time_fail_the_load() {
+        // Edit lists move one rendition 0.4 frames earlier and the other 0.4 frames later.
+        let shifted = |by: i64| {
+            let data = crate::test_util::craft("aligned-180-h264.mp4", |m| {
+                let e = &mut m.trak[0].edts.as_mut().unwrap().elst.as_mut().unwrap().entries[0];
+                e.media_time = e.media_time.map(|t| (t as i64 + by) as u64);
+            });
+            (
+                source::parse(data.clone()).unwrap(),
+                Arc::new(data) as Arc<dyn ReadAt>,
+            )
+        };
+        let e = build_video(
+            "x",
+            2.0,
+            &["a", "b"],
+            vec![shifted(205), shifted(-205)],
+            Residency::Lazy,
+        )
+        .unwrap_err();
+        assert!(e.contains("time 0"), "{e}");
+    }
+
+    #[test]
     fn misaligned_is_rejected() {
         let e = video("m", &["aligned-180-h264.mp4", "misaligned-90-h264.mp4"], 2.0).unwrap_err();
         assert!(e.contains("not aligned"), "{e}");

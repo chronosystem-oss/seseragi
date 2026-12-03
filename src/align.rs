@@ -65,11 +65,28 @@ pub fn plan(names: &[&str], videos: &[&Track], target: f64) -> Result<Cuts, Stri
         .filter(|&t| keys[1..].iter().all(|k| find(k, t).is_some()))
         .collect();
 
+    if common.first().is_none_or(|t| t.abs() > tol) {
+        return Err(format!(
+            "the renditions do not share a keyframe at time 0 ({} of {} keyframes of '{}' are in every \
+             rendition): keyframes are not aligned",
+            common.len(),
+            keys[0].len(),
+            names[0]
+        ));
+    }
     let mut cut_times = vec![0.0];
     for &t in &common[1..] {
         if t - cut_times[cut_times.len() - 1] + tol >= target {
             cut_times.push(t);
         }
+    }
+    // A short tail (a lone keyframe after the last full segment, say) joins the segment before
+    // it: alone, its few bytes over a few milliseconds would set the peak BANDWIDTH.
+    if let [.., before, last] = cut_times[..]
+        && d0 - last < target / 2.0
+        && d0 - before <= 2.0 * target
+    {
+        cut_times.pop();
     }
 
     let mut ends = cut_times[1..].to_vec();
@@ -139,6 +156,33 @@ mod tests {
         let c = plan(&["a", "b"], &[&a, &b], 4.0).unwrap();
         assert_eq!(c.0[0], vec![0, 120, 240]);
         assert_eq!(c.0[1], vec![0, 120, 240]);
+    }
+
+    #[test]
+    fn short_tail_joins_the_previous_segment() {
+        // 4 s and one frame at 30 fps, keyframe every second: the frame at 4.0 s is a keyframe.
+        let a = synthetic(121, 30, 15360, 512);
+        let c = plan(&["a"], &[&a], 2.0).unwrap();
+        assert_eq!(c.0[0], vec![0, 60]);
+        // Half a segment or more stays on its own.
+        let a = synthetic(150, 30, 15360, 512);
+        assert_eq!(plan(&["a"], &[&a], 2.0).unwrap().0[0], vec![0, 60, 120]);
+        // Joined only while the result stays within twice the target.
+        let a = synthetic(301, 150, 15360, 512);
+        assert_eq!(plan(&["a"], &[&a], 5.0).unwrap().0[0], vec![0, 150]);
+        let a = synthetic(240, 119, 15360, 512);
+        assert_eq!(plan(&["a"], &[&a], 2.0).unwrap().0[0], vec![0, 119, 238]);
+    }
+
+    #[test]
+    fn no_common_keyframe_is_an_error_not_a_panic() {
+        // Each starts within half a frame of 0, but 0.8 frames apart from each other.
+        let mut a = synthetic(60, 30, 15360, 512);
+        let mut b = synthetic(60, 30, 15360, 512);
+        a.samples.iter_mut().for_each(|s| s.cts = 200);
+        b.samples.iter_mut().for_each(|s| s.cts = -200);
+        let e = plan(&["a", "b"], &[&a, &b], 1.0).unwrap_err();
+        assert!(e.contains("time 0"), "{e}");
     }
 
     #[test]
