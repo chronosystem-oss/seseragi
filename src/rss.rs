@@ -6,13 +6,23 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Resident set size of this process, without unsafe code: `/proc/self/status` on Linux,
-//! `ps` elsewhere (macOS). `None` where neither works.
+//! `/bin/ps` elsewhere (macOS). `None` where neither works.
+
+use std::time::Duration;
+
+/// How often to sample RSS during a reload: reading `/proc` is cheap, starting `ps` is not.
+pub const SAMPLE_INTERVAL: Duration = if cfg!(target_os = "linux") {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(1)
+};
 
 pub fn current() -> Option<u64> {
     if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
         return status_kib(&text, "VmRSS:").map(|k| k * 1024);
     }
-    let out = std::process::Command::new("ps")
+    // By absolute path: nothing is looked up in PATH.
+    let out = std::process::Command::new("/bin/ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
         .ok()?;

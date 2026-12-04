@@ -53,6 +53,8 @@ pub struct Options {
     /// How long a replaced version stays reachable by its hashed URLs, for players that loaded
     /// its playlist before the replacement.
     pub keep_replaced: Duration,
+    /// The restart-only settings as read at startup, to warn when a reload finds them changed.
+    pub startup: Option<crate::config::RestartOnly>,
 }
 
 impl Default for Options {
@@ -67,6 +69,7 @@ impl Default for Options {
             memory_env: None,
             memory_cli: None,
             keep_replaced: Duration::from_secs(600),
+            startup: None,
         }
     }
 }
@@ -92,6 +95,10 @@ impl MemState {
     }
 }
 
+/// A failed segment build is not tried again for this long: requests for it in the meantime get
+/// the same error without reading the source file or logging again.
+const BUILD_FAILURE_MEMORY: Duration = Duration::from_secs(10);
+
 /// The outcome of a segment build, once there is one.
 type Pending = watch::Receiver<Option<Result<Bytes, String>>>;
 
@@ -104,6 +111,8 @@ pub struct AppState {
     pub options: Options,
     /// Segments being built on request, by hash: later requests wait for the same build.
     building: Mutex<HashMap<String, Pending>>,
+    /// Recent build failures, by hash (see [`BUILD_FAILURE_MEMORY`]).
+    failed: Mutex<HashMap<String, (Instant, String)>>,
     /// Bytes of the segments being built (counted against the media budget).
     building_bytes: AtomicUsize,
     /// Media budget left after resident data; the cache gets this minus `building_bytes`.
@@ -132,6 +141,7 @@ impl AppState {
             }),
             options,
             building: Mutex::default(),
+            failed: Mutex::default(),
             building_bytes: AtomicUsize::new(0),
             cache_room: AtomicUsize::new(0),
             build_slots: Arc::new(Semaphore::new(
@@ -352,6 +362,9 @@ impl AppState {
                         self.metrics.cache_hits.fetch_add(1, Relaxed);
                         return Ok(d);
                     }
+                    if let Some(e) = self.recent_failure(&seg.hash) {
+                        return Err(e);
+                    }
                     let (tx, rx) = watch::channel(None);
                     b.insert(seg.hash.clone(), rx.clone());
                     self.start_build(video.clone(), r, n, tx);
@@ -365,6 +378,12 @@ impl AppState {
         }
     }
 
+    fn recent_failure(&self, hash: &str) -> Option<String> {
+        let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, e) = failed.get(hash)?;
+        (at.elapsed() < BUILD_FAILURE_MEMORY).then(|| e.clone())
+    }
+
     fn start_build(
         self: &Arc<Self>,
         video: Arc<Video>,
@@ -374,17 +393,18 @@ impl AppState {
     ) {
         self.metrics.cache_misses.fetch_add(1, Relaxed);
         let len = video.renditions[r].segments[n].len;
-        self.building_bytes.fetch_add(len, Relaxed);
-        self.fit_cache();
         // Removes the map entry and the byte count however the task ends.
         let mut guard = BuildGuard {
             state: self.clone(),
             hash: video.renditions[r].segments[n].hash.clone(),
-            len,
+            len: 0,
         };
         tokio::spawn(async move {
             let state = guard.state.clone();
             let slot = state.build_slots.clone().acquire_owned().await;
+            // Counted only now: builds waiting for a slot hold no bytes yet, and must not
+            // shrink the cache.
+            guard.hold_bytes(len);
             let v = video.clone();
             let built = tokio::task::spawn_blocking(move || {
                 let _slot = slot;
@@ -401,6 +421,9 @@ impl AppState {
                 Err(e) => {
                     state.metrics.segment_build_errors.fetch_add(1, Relaxed);
                     tracing::error!(video = %video.id, "{e}");
+                    let mut failed = state.failed.lock().unwrap_or_else(|e| e.into_inner());
+                    failed.retain(|_, (at, _)| at.elapsed() < BUILD_FAILURE_MEMORY);
+                    failed.insert(guard.hash.clone(), (Instant::now(), e.clone()));
                 }
             }
             drop(guard);
@@ -416,6 +439,12 @@ struct BuildGuard {
 }
 
 impl BuildGuard {
+    fn hold_bytes(&mut self, len: usize) {
+        self.state.building_bytes.fetch_add(len, Relaxed);
+        self.len = len;
+        self.state.fit_cache();
+    }
+
     fn release_bytes(&mut self) {
         self.state.building_bytes.fetch_sub(self.len, Relaxed);
         self.len = 0;
@@ -1130,6 +1159,69 @@ mod tests {
             assert_eq!((s, b), (StatusCode::OK, data.clone()));
         }
         assert_eq!(state.metrics.cache_misses.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn builds_waiting_for_a_slot_do_not_shrink_the_cache() {
+        let state = state_with(
+            Residency::Lazy,
+            Options {
+                memory: Resolved {
+                    bytes: Some(u64::MAX / 2),
+                    source: "config",
+                },
+                ..Options::default()
+            },
+        );
+        let capacity = state.cache.stats().capacity;
+        let video = state.library().videos["demo"].clone();
+        // Every build slot is busy.
+        let slots = state.build_slots.available_permits() as u32;
+        let busy = state.build_slots.clone().acquire_many_owned(slots).await.unwrap();
+        let waiters: Vec<_> = (0..3)
+            .map(|n| {
+                let (s, v) = (state.clone(), video.clone());
+                tokio::spawn(async move { s.segment(&v, 0, n).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.building.lock().unwrap().len(), 3);
+        assert_eq!(state.building_bytes.load(Relaxed), 0);
+        assert_eq!(state.cache.stats().capacity, capacity);
+        drop(busy);
+        for w in waiters {
+            w.await.unwrap().unwrap();
+        }
+        assert_eq!(state.building_bytes.load(Relaxed), 0);
+        assert_eq!(state.cache.stats().capacity, capacity);
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_is_not_repeated_at_once() {
+        let state = state_with(Residency::Lazy, Options::default());
+        // As if the source file had been overwritten: the segment no longer matches its hash.
+        let mut video = state.library().videos["demo"].light();
+        video.renditions[0].segments[1].hash = "0".repeat(16);
+        let video = Arc::new(video);
+        for _ in 0..3 {
+            let e = state.segment(&video, 0, 1).await.unwrap_err();
+            assert!(e.contains("differs from load time"), "{e}");
+        }
+        assert_eq!(state.metrics.cache_misses.load(Relaxed), 1);
+        assert_eq!(state.metrics.segment_build_errors.load(Relaxed), 1);
+        assert!(state.building.lock().unwrap().is_empty());
+
+        // Once the failure is forgotten the build is tried again.
+        let long_ago = Instant::now().checked_sub(BUILD_FAILURE_MEMORY).unwrap();
+        state
+            .failed
+            .lock()
+            .unwrap()
+            .values_mut()
+            .for_each(|f| f.0 = long_ago);
+        state.segment(&video, 0, 1).await.unwrap_err();
+        assert_eq!(state.metrics.segment_build_errors.load(Relaxed), 2);
+        assert_eq!(state.failed.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

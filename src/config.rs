@@ -50,11 +50,61 @@ pub struct Config {
     /// keep-alive connection stays open).
     #[serde(default = "default_header_timeout")]
     pub header_timeout_seconds: f64,
+    /// After SIGTERM or Ctrl-C, connections still open after this time are dropped.
+    #[serde(default = "default_shutdown_timeout")]
+    pub shutdown_timeout_seconds: f64,
     /// How long replaced media stays reachable by its old URLs after a reload.
     #[serde(default = "default_keep_replaced")]
     pub keep_replaced_seconds: f64,
     #[serde(default, rename = "video")]
     pub videos: Vec<VideoConfig>,
+}
+
+/// The settings read only at startup: a reload does not apply changes to them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestartOnly {
+    pub listen: SocketAddr,
+    pub admin_listen: AdminListen,
+    pub client_hints: bool,
+    pub metrics: bool,
+    pub watch: bool,
+    pub watch_interval_seconds: f64,
+    pub max_connections: usize,
+    pub max_concurrent_requests: usize,
+    pub request_timeout_seconds: f64,
+    pub idle_timeout_seconds: f64,
+    pub header_timeout_seconds: f64,
+    pub shutdown_timeout_seconds: f64,
+    pub keep_replaced_seconds: f64,
+}
+
+impl RestartOnly {
+    /// Names of the settings that differ in `now`.
+    pub fn changed(&self, now: &RestartOnly) -> Vec<&'static str> {
+        macro_rules! differing {
+            ($($field:ident),*) => {
+                [$((stringify!($field), self.$field != now.$field)),*]
+            };
+        }
+        differing!(
+            listen,
+            admin_listen,
+            client_hints,
+            metrics,
+            watch,
+            watch_interval_seconds,
+            max_connections,
+            max_concurrent_requests,
+            request_timeout_seconds,
+            idle_timeout_seconds,
+            header_timeout_seconds,
+            shutdown_timeout_seconds,
+            keep_replaced_seconds
+        )
+        .into_iter()
+        .filter_map(|(name, differs)| differs.then_some(name))
+        .collect()
+    }
 }
 
 /// The admin listener's address, or off.
@@ -181,6 +231,10 @@ fn default_header_timeout() -> f64 {
     10.0
 }
 
+fn default_shutdown_timeout() -> f64 {
+    30.0
+}
+
 fn default_keep_replaced() -> f64 {
     600.0
 }
@@ -214,6 +268,24 @@ impl Config {
         Ok((config, plans))
     }
 
+    pub fn restart_only(&self) -> RestartOnly {
+        RestartOnly {
+            listen: self.listen,
+            admin_listen: self.admin_listen,
+            client_hints: self.client_hints,
+            metrics: self.metrics,
+            watch: self.watch,
+            watch_interval_seconds: self.watch_interval_seconds,
+            max_connections: self.max_connections,
+            max_concurrent_requests: self.max_concurrent_requests,
+            request_timeout_seconds: self.request_timeout_seconds,
+            idle_timeout_seconds: self.idle_timeout_seconds,
+            header_timeout_seconds: self.header_timeout_seconds,
+            shutdown_timeout_seconds: self.shutdown_timeout_seconds,
+            keep_replaced_seconds: self.keep_replaced_seconds,
+        }
+    }
+
     fn check_limits(&self) -> anyhow::Result<()> {
         let secs = |v: f64, name: &str, range: std::ops::RangeInclusive<f64>| {
             anyhow::ensure!(
@@ -239,6 +311,11 @@ impl Config {
             self.header_timeout_seconds,
             "header_timeout_seconds",
             0.1..=3600.0,
+        )?;
+        secs(
+            self.shutdown_timeout_seconds,
+            "shutdown_timeout_seconds",
+            0.0..=3600.0,
         )?;
         secs(
             self.keep_replaced_seconds,
@@ -380,7 +457,42 @@ mod tests {
         assert!(plan("unknown = 1").is_err());
         assert!(plan("max_connections = 0").is_err());
         assert!(plan("request_timeout_seconds = 0").is_err());
+        assert!(plan("shutdown_timeout_seconds = -1").is_err());
         assert!(plan("memory_limit = \"12 parsecs\"").is_err());
+    }
+
+    #[test]
+    fn restart_only_settings_that_changed_are_named() {
+        let at_start = toml::from_str::<Config>("").unwrap().restart_only();
+        // Reloadable settings are not in the list.
+        let same: Config = toml::from_str(
+            "memory_limit = \"1GiB\"\nmedia_dir = \"/m\"\n[[video]]\nid = \"x\"\nrenditions = [\"a.mp4\"]",
+        )
+        .unwrap();
+        assert!(at_start.changed(&same.restart_only()).is_empty());
+        for (line, name) in [
+            ("listen = \"127.0.0.1:9\"", "listen"),
+            ("admin_listen = \"off\"", "admin_listen"),
+            ("client_hints = false", "client_hints"),
+            ("metrics = false", "metrics"),
+            ("watch = true", "watch"),
+            ("watch_interval_seconds = 9", "watch_interval_seconds"),
+            ("max_connections = 9", "max_connections"),
+            ("max_concurrent_requests = 9", "max_concurrent_requests"),
+            ("request_timeout_seconds = 9", "request_timeout_seconds"),
+            ("idle_timeout_seconds = 9", "idle_timeout_seconds"),
+            ("header_timeout_seconds = 9", "header_timeout_seconds"),
+            ("shutdown_timeout_seconds = 9", "shutdown_timeout_seconds"),
+            ("keep_replaced_seconds = 9", "keep_replaced_seconds"),
+        ] {
+            let now = toml::from_str::<Config>(line).unwrap().restart_only();
+            assert_eq!(at_start.changed(&now), [name], "{line}");
+        }
+        let now: Config = toml::from_str("watch = true\nmax_connections = 9").unwrap();
+        assert_eq!(
+            at_start.changed(&now.restart_only()),
+            ["watch", "max_connections"]
+        );
     }
 
     #[test]

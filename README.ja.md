@@ -308,7 +308,8 @@ docker run --memory 1g -v /srv/videos:/srv/videos:ro seseragi /srv/videos/config
 - ファイルの差し替えは 上書きではなく 書き終えたファイルをリネーム (`mv`) で置き換えてください。
   古いファイルは開いたままのディスクリプターから読み続けられます
 - `memory_limit` はリロードで読み直します。`listen`・`admin_listen`・接続数の上限・タイムアウト・
-  `client_hints`・`metrics`・`keep_replaced_seconds` の変更には再起動が必要です
+  `watch`・`watch_interval_seconds`・`client_hints`・`metrics`・`keep_replaced_seconds` の変更には
+  再起動が必要です。リロードの時にこれらが変わっていれば その名前を警告としてログに出します
 
 ## ヘルスチェックとメトリクス
 
@@ -331,7 +332,7 @@ curl http://127.0.0.1:4141/metrics
 | `seseragi_requests_total{kind,status}` | 種類 (master・media・init・segment・other) とステータスごとのリクエスト数 |
 | `seseragi_response_bytes_total{kind}` | 送信したボディのバイト数 |
 | `seseragi_segment_cache_hits_total`, `_misses_total`, `_evictions_total`, `_rejected_total`, `_entries`, `_hit_ratio` | セグメントのキャッシュ |
-| `seseragi_segment_build_errors_total` | 作り直せなかったセグメント (ファイルがその場で書き換えられた) |
+| `seseragi_segment_build_errors_total` | 作り直せなかったセグメント (ファイルがその場で書き換えられた)。失敗したセグメントは 10 秒間は作り直さず その間のリクエストには 503 を返す |
 | `seseragi_memory_bytes{part}` | 保持しているバイト数: playlist・init・segment (常駐)・cache・building (リクエストを受けて作成中のセグメント) |
 | `seseragi_memory_limit_bytes`, `seseragi_memory_effective_limit_bytes`, `seseragi_memory_limit_info{source}`, `seseragi_memory_pressure` | 上限・実効の上限・その出どころ・メモリの逼迫 |
 | `seseragi_resident_set_bytes`, `seseragi_resident_set_peak_bytes` | プロセスの RSS とそのピーク |
@@ -348,6 +349,7 @@ curl http://127.0.0.1:4141/metrics
 | `header_timeout_seconds` | 10 | リクエストヘッダーは どれだけ少しずつ届いても この時間内に全部届く必要がある。使われていない keep-alive の接続もこの時間で閉じる |
 | `max_concurrent_requests` | 256 | 同時に処理するメディアのリクエスト数 (全 URL の合計)。超えた分は待つ |
 | `request_timeout_seconds` | 30 | 空きを待つ時間も含め この時間内に応答できなかったリクエストは 503 になる |
+| `shutdown_timeout_seconds` | 30 | SIGTERM か Ctrl-C を受けた後 処理中のリクエストが終わるのをこの時間まで待つ。まだ開いている接続は切り その数をログに出す |
 
 seseragi が話すのは平文の HTTP/1.1 です。クライアントとの TLS と HTTP/2 はリバースプロキシの
 役目です。上流への接続を開いたままにするプロキシは `header_timeout_seconds` より前に閉じるように

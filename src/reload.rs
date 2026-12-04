@@ -36,11 +36,14 @@ pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String
         Ok(c) => c,
         Err(e) => return fail(format!("config: {e:#}")),
     };
-    if config.client_hints != state.options.client_hints
-        || config.metrics != state.options.metrics
-        || config.keep_replaced_seconds != state.options.keep_replaced.as_secs_f64()
-    {
-        tracing::warn!("client_hints, metrics and keep_replaced_seconds change only on restart");
+    if let Some(startup) = &state.options.startup {
+        let changed = startup.changed(&config.restart_only());
+        if !changed.is_empty() {
+            tracing::warn!(
+                "changed in the config but applied only on restart: {}",
+                changed.join(", ")
+            );
+        }
     }
     let opts = &state.options;
     let (setting, layer) = match memlimit::choose(
@@ -96,6 +99,7 @@ pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String
             Refresh::Failed(e) => {
                 if old.is_some() {
                     tracing::error!(id = %plan.id, "video not rebuilt, keeping the previous version: {e}");
+                    kept(&old);
                 } else {
                     tracing::error!(id = %plan.id, "video skipped: {e}");
                 }
@@ -130,20 +134,21 @@ pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String
     Ok(report)
 }
 
-/// Samples RSS every 100 ms on a thread until stopped; returns the highest value.
+/// Samples RSS every [`crate::rss::SAMPLE_INTERVAL`] on a thread until stopped; returns the
+/// highest value.
 struct RssSampler {
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::mpsc::Sender<()>,
     thread: std::thread::JoinHandle<Option<u64>>,
 }
 
 impl RssSampler {
     fn start() -> Self {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop.clone();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
             let mut peak = crate::rss::current();
-            while !flag.load(Relaxed) {
-                std::thread::sleep(Duration::from_millis(100));
+            // Ends as soon as `stop` is dropped, without waiting out the interval.
+            while stopped.recv_timeout(crate::rss::SAMPLE_INTERVAL) == Err(Timeout) {
                 peak = peak.max(crate::rss::current());
             }
             peak.max(crate::rss::current())
@@ -152,7 +157,7 @@ impl RssSampler {
     }
 
     fn stop(self) -> Option<u64> {
-        self.stop.store(true, Relaxed);
+        drop(self.stop);
         self.thread.join().ok().flatten()
     }
 }
@@ -344,6 +349,39 @@ mod tests {
         assert_eq!(m.library_builds.load(Relaxed), 4);
         assert!(!state.last_reload_ok.load(Relaxed));
         assert_eq!(state.health().unwrap_err(), ["last reload failed"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A video kept because its replacement failed still holds its segments: with them counted,
+    /// the other video's new build no longer fits and the library turns lazy.
+    #[test]
+    fn a_version_kept_after_a_failed_rebuild_counts_against_the_budget() {
+        let dir = scratch("kept-budget");
+        copy(&dir, "aligned-360-h264.mp4", "a.mp4");
+        copy(&dir, "aligned-180-h264.mp4", "b.mp4");
+        let videos = "[[video]]\nid = \"a\"\nsegment_seconds = 2\nrenditions = [\"a.mp4\"]\n\
+                      [[video]]\nid = \"b\"\nsegment_seconds = 2\nrenditions = [\"b.mp4\"]\n";
+        let config = dir.join("seseragi.toml");
+        std::fs::write(&config, videos).unwrap();
+        let state = start(&config);
+        let a = state.library().videos["a"].held_segment_bytes();
+
+        std::fs::write(dir.join("a.mp4"), b"not an mp4").unwrap();
+        copy(&dir, "aligned-180-hevc.mp4", "b.mp4");
+        let (_, plans) = Config::from_file(&config).unwrap();
+        let b = library::load_video(&plans[1], library::Residency::Prebuilt)
+            .unwrap()
+            .held_segment_bytes();
+        // A media budget (80% of the limit) just short of both, though each fits alone.
+        let budget = (a + b - 1) / 4 * 4;
+        assert!(budget > a.max(b));
+        std::fs::write(&config, format!("memory_limit = {}\n{videos}", budget / 4 * 5)).unwrap();
+
+        let r = reload(&state, &config).unwrap();
+        assert_eq!((r.built, r.failed.len()), (1, 1));
+        let lib = state.library();
+        assert_eq!(lib.videos["a"].held_segment_bytes(), a);
+        assert_eq!(lib.videos["b"].residency, library::Residency::Lazy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

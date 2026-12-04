@@ -154,12 +154,15 @@ impl AsyncWrite for LimitedStream {
 }
 
 /// Serves `app` over HTTP/1.1 on `listener` until `shutdown` completes, then lets open requests
-/// finish. A request header not received in full within `header_timeout` of the server waiting
-/// for it closes the connection; this also bounds how long an unused keep-alive connection stays.
+/// finish for up to `shutdown_timeout` and drops the connections still open after it (the idle
+/// timer restarts on every byte, so a slow reader could otherwise keep the process alive).
+/// A request header not received in full within `header_timeout` of the server waiting for it
+/// closes the connection; this also bounds how long an unused keep-alive connection stays.
 pub async fn serve(
     mut listener: LimitedListener,
     app: axum::Router,
     header_timeout: Duration,
+    shutdown_timeout: Duration,
     shutdown: impl std::future::Future<Output = ()>,
 ) {
     use axum::serve::Listener;
@@ -169,23 +172,37 @@ pub async fn serve(
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout)
         .keep_alive(true);
+    let mut conns = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
     loop {
         let (io, _) = tokio::select! {
             accepted = listener.accept() => accepted,
+            // Forget connections that have ended.
+            Some(_) = conns.join_next() => continue,
             () = &mut shutdown => break,
         };
         let service = TowerToHyperService::new(app.clone());
         let conn = builder.serve_connection(TokioIo::new(io), service);
         let conn = graceful.watch(conn);
-        tokio::spawn(async move {
+        conns.spawn(async move {
             if let Err(e) = conn.await {
                 tracing::debug!("connection closed: {e}");
             }
         });
     }
     drop(listener);
-    graceful.shutdown().await;
+    if tokio::time::timeout(shutdown_timeout, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        while conns.try_join_next().is_some() {}
+        tracing::warn!(
+            connections = conns.len(),
+            seconds = shutdown_timeout.as_secs_f64(),
+            "shutdown timeout: dropping open connections"
+        );
+        conns.shutdown().await;
+    }
 }
 
 #[cfg(test)]
@@ -223,7 +240,13 @@ mod tests {
         let addr = tcp.local_addr().unwrap();
         let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
         let l = LimitedListener::new(tcp, 4, idle);
-        tokio::spawn(serve(l, app, header, std::future::pending()));
+        tokio::spawn(serve(
+            l,
+            app,
+            header,
+            Duration::from_secs(30),
+            std::future::pending(),
+        ));
         addr
     }
 
@@ -283,6 +306,37 @@ mod tests {
         // hyper starts the header clock when it waits for the next request, so a keep-alive
         // connection left unused for the header timeout is closed too.
         tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(closed_within(&mut c, Duration::from_millis(500)).await.is_ok());
+    }
+
+    /// A client that keeps a connection busy (here: a header trickling in, within both timeouts)
+    /// cannot hold up shutdown past the shutdown timeout.
+    #[tokio::test]
+    async fn shutdown_drops_connections_after_the_timeout() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let l = LimitedListener::new(tcp, 4, Duration::from_secs(30));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(
+            l,
+            app,
+            Duration::from_secs(30),
+            Duration::from_millis(300),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(()).unwrap();
+        let started = Instant::now();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), server).await.is_ok(),
+            "serve still running long after the shutdown timeout"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(250));
         assert!(closed_within(&mut c, Duration::from_millis(500)).await.is_ok());
     }
 

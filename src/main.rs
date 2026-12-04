@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use seseragi::config::{AdminListen, Config};
 use seseragi::library::{self, Library, Residency};
 use seseragi::net::LimitedListener;
@@ -67,6 +68,11 @@ fn main() -> ExitCode {
             Some("-V" | "--version") => {
                 println!("seseragi {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
+            }
+            // An unknown option is not a config path.
+            Some(a) if a.starts_with('-') => {
+                eprintln!("unknown option {a}\n{USAGE}");
+                return ExitCode::from(2);
             }
             _ if config.is_none() => config = Some(PathBuf::from(arg)),
             _ => {
@@ -168,6 +174,7 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
             memory_env,
             memory_cli,
             keep_replaced: Duration::from_secs_f64(config.keep_replaced_seconds),
+            startup: Some(config.restart_only()),
         },
     );
     state.metrics.library_built(started.elapsed());
@@ -179,7 +186,9 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async move {
-        let tcp = tokio::net::TcpListener::bind(config.listen).await?;
+        let tcp = tokio::net::TcpListener::bind(config.listen)
+            .await
+            .with_context(|| format!("cannot listen on {} (listen)", config.listen))?;
         tracing::info!(
             addr = %tcp.local_addr()?,
             videos = state.library().videos.len(),
@@ -197,13 +206,16 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
         }
         let idle = Duration::from_secs_f64(config.idle_timeout_seconds);
         let header_timeout = Duration::from_secs_f64(config.header_timeout_seconds);
+        let shutdown_timeout = Duration::from_secs_f64(config.shutdown_timeout_seconds);
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
             let _ = rx.wait_for(|s| *s).await;
         };
         let admin = match config.admin_listen {
             AdminListen::At(addr) => {
-                let tcp = tokio::net::TcpListener::bind(addr).await?;
+                let tcp = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .with_context(|| format!("cannot listen on {addr} (admin_listen)"))?;
                 tracing::info!(addr = %tcp.local_addr()?, metrics = config.metrics, "admin listening (/healthz, /metrics)");
                 let listener = LimitedListener::new(tcp, ADMIN_CONNECTIONS, idle);
                 let app = seseragi::server::admin_router(state.clone());
@@ -211,6 +223,7 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
                     listener,
                     app,
                     header_timeout,
+                    shutdown_timeout,
                     until_stopped(stopped.clone()),
                 )))
             }
@@ -222,7 +235,14 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
             shutdown().await;
             let _ = stop.send(true);
         });
-        seseragi::net::serve(listener, app, header_timeout, until_stopped(stopped)).await;
+        seseragi::net::serve(
+            listener,
+            app,
+            header_timeout,
+            shutdown_timeout,
+            until_stopped(stopped),
+        )
+        .await;
         if let Some(admin) = admin {
             let _ = admin.await;
         }

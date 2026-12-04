@@ -300,7 +300,8 @@ so a file being copied is not read half-written), rebuilds the library in the ba
 - Replace files by renaming a finished file into place (`mv`), not by writing over them: the old
   file stays readable through the open descriptor
 - `memory_limit` is re-read on reload; `listen`, `admin_listen`, connection limits, timeouts,
-  `client_hints`, `metrics` and `keep_replaced_seconds` need a restart
+  `watch`, `watch_interval_seconds`, `client_hints`, `metrics` and `keep_replaced_seconds` need a
+  restart. A reload that finds one of them changed logs a warning naming it
 
 ## Health and metrics
 
@@ -322,7 +323,7 @@ or the resident set has been above 95% of the effective limit for three checks i
 | `seseragi_requests_total{kind,status}` | Requests by kind (master, media, init, segment, other) and status |
 | `seseragi_response_bytes_total{kind}` | Body bytes sent |
 | `seseragi_segment_cache_hits_total`, `_misses_total`, `_evictions_total`, `_rejected_total`, `_entries`, `_hit_ratio` | Segment cache |
-| `seseragi_segment_build_errors_total` | Segments that could not be rebuilt (file changed in place) |
+| `seseragi_segment_build_errors_total` | Segments that could not be rebuilt (file changed in place). A failed segment is not tried again for 10 s; requests for it get 503 meanwhile |
 | `seseragi_memory_bytes{part}` | Bytes held: playlist, init, segment (resident), cache, and building (segments being built on request) |
 | `seseragi_memory_limit_bytes`, `seseragi_memory_effective_limit_bytes`, `seseragi_memory_limit_info{source}`, `seseragi_memory_pressure` | Limit, limit in force, its source, pressure |
 | `seseragi_resident_set_bytes`, `seseragi_resident_set_peak_bytes` | Process RSS and its peak |
@@ -339,6 +340,7 @@ or the resident set has been above 95% of the effective limit for three checks i
 | `header_timeout_seconds` | 10 | A request header must arrive in full within this time, however slowly it trickles in; an unused keep-alive connection is closed after it too |
 | `max_concurrent_requests` | 256 | Media requests handled at once, all URLs together; more wait |
 | `request_timeout_seconds` | 30 | A request not answered in time, waiting for a slot included, gets 503 |
+| `shutdown_timeout_seconds` | 30 | On SIGTERM or Ctrl-C, open requests get this long to finish; connections still open are then dropped and their number logged |
 
 seseragi speaks HTTP/1.1 (plain); TLS and HTTP/2 to clients belong to the reverse proxy. A proxy
 that keeps upstream connections open should close them before `header_timeout_seconds` (nginx:
