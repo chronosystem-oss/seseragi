@@ -445,10 +445,19 @@ pub struct Limits {
 
 /// The media: playlists and segments. Nothing else is served here.
 pub fn router(state: Arc<AppState>) -> Router {
+    counted(media_routes(), state)
+}
+
+fn media_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v/{id}/master.m3u8", get(master))
         .route("/v/{id}/{rendition}/{file}", get(rendition_file))
         .fallback(|| async { not_found() })
+}
+
+/// The counting layer goes outermost, so a 503 from [`with_limits`] is counted too.
+fn counted(routes: Router<Arc<AppState>>, state: Arc<AppState>) -> Router {
+    routes
         .layer(middleware::from_fn_with_state(state.clone(), count))
         .with_state(state)
 }
@@ -464,13 +473,13 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
 
 /// [`router`] with a request timeout and a cap on requests handled at once.
 pub fn router_with_limits(state: Arc<AppState>, limits: Limits) -> Router {
-    with_limits(router(state), limits)
+    counted(with_limits(media_routes(), limits), state)
 }
 
 /// One cap on requests handled at once, shared by every route (a tower concurrency layer added
 /// with `Router::layer` would get a semaphore per route), and a timeout that also covers the wait
 /// for a slot: a request not answered within `request_timeout` gets 503.
-pub fn with_limits(router: Router, limits: Limits) -> Router {
+pub fn with_limits<S: Clone + Send + Sync + 'static>(router: Router<S>, limits: Limits) -> Router<S> {
     let gate = Arc::new(Gate {
         slots: tokio::sync::Semaphore::new(limits.max_concurrent_requests.max(1)),
         timeout: limits.request_timeout,
@@ -1309,6 +1318,31 @@ mod tests {
         assert_eq!(call(&app, "GET", "/b", None).await.0, StatusCode::OK);
         assert!(started.elapsed() < Duration::from_millis(100));
         assert_eq!(a.await.unwrap(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_busy_503_is_counted() {
+        let (_, state) = app();
+        let slow = Router::new().route(
+            "/v/demo/master.m3u8",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "slow"
+            }),
+        );
+        let limits = Limits {
+            max_concurrent_requests: 1,
+            request_timeout: Duration::from_millis(100),
+        };
+        let app = counted(with_limits(slow, limits), state.clone());
+        let (s, _, _) = call(&app, "GET", "/v/demo/master.m3u8", None).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        let (_, _, b) = call(&admin_router(state), "GET", "/metrics", None).await;
+        let text = String::from_utf8(b.to_vec()).unwrap();
+        assert!(
+            text.contains("seseragi_requests_total{kind=\"master\",status=\"503\"} 1\n"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
