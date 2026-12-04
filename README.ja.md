@@ -331,7 +331,7 @@ curl http://127.0.0.1:4141/metrics
 | `seseragi_requests_total{kind,status}` | 種類 (master・media・init・segment・other) とステータスごとのリクエスト数 |
 | `seseragi_response_bytes_total{kind}` | 送信したボディのバイト数 |
 | `seseragi_segment_cache_hits_total`, `_misses_total`, `_evictions_total`, `_rejected_total`, `_entries`, `_hit_ratio` | セグメントのキャッシュ |
-| `seseragi_segment_build_errors_total` | 作り直せなかったセグメント (ファイルがその場で書き換えられた) |
+| `seseragi_segment_build_errors_total` | 作り直せなかったセグメント (ファイルがその場で書き換えられた)。失敗したセグメントは 10 秒間は作り直さず その間のリクエストには 503 を返す |
 | `seseragi_memory_bytes{part}` | 保持しているバイト数: playlist・init・segment (常駐)・cache・building (リクエストを受けて作成中のセグメント) |
 | `seseragi_memory_limit_bytes`, `seseragi_memory_effective_limit_bytes`, `seseragi_memory_limit_info{source}`, `seseragi_memory_pressure` | 上限・実効の上限・その出どころ・メモリの逼迫 |
 | `seseragi_resident_set_bytes`, `seseragi_resident_set_peak_bytes` | プロセスの RSS とそのピーク |

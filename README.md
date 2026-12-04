@@ -322,7 +322,7 @@ or the resident set has been above 95% of the effective limit for three checks i
 | `seseragi_requests_total{kind,status}` | Requests by kind (master, media, init, segment, other) and status |
 | `seseragi_response_bytes_total{kind}` | Body bytes sent |
 | `seseragi_segment_cache_hits_total`, `_misses_total`, `_evictions_total`, `_rejected_total`, `_entries`, `_hit_ratio` | Segment cache |
-| `seseragi_segment_build_errors_total` | Segments that could not be rebuilt (file changed in place) |
+| `seseragi_segment_build_errors_total` | Segments that could not be rebuilt (file changed in place). A failed segment is not tried again for 10 s; requests for it get 503 meanwhile |
 | `seseragi_memory_bytes{part}` | Bytes held: playlist, init, segment (resident), cache, and building (segments being built on request) |
 | `seseragi_memory_limit_bytes`, `seseragi_memory_effective_limit_bytes`, `seseragi_memory_limit_info{source}`, `seseragi_memory_pressure` | Limit, limit in force, its source, pressure |
 | `seseragi_resident_set_bytes`, `seseragi_resident_set_peak_bytes` | Process RSS and its peak |

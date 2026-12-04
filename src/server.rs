@@ -92,6 +92,10 @@ impl MemState {
     }
 }
 
+/// A failed segment build is not tried again for this long: requests for it in the meantime get
+/// the same error without reading the source file or logging again.
+const BUILD_FAILURE_MEMORY: Duration = Duration::from_secs(10);
+
 /// The outcome of a segment build, once there is one.
 type Pending = watch::Receiver<Option<Result<Bytes, String>>>;
 
@@ -104,6 +108,8 @@ pub struct AppState {
     pub options: Options,
     /// Segments being built on request, by hash: later requests wait for the same build.
     building: Mutex<HashMap<String, Pending>>,
+    /// Recent build failures, by hash (see [`BUILD_FAILURE_MEMORY`]).
+    failed: Mutex<HashMap<String, (Instant, String)>>,
     /// Bytes of the segments being built (counted against the media budget).
     building_bytes: AtomicUsize,
     /// Media budget left after resident data; the cache gets this minus `building_bytes`.
@@ -132,6 +138,7 @@ impl AppState {
             }),
             options,
             building: Mutex::default(),
+            failed: Mutex::default(),
             building_bytes: AtomicUsize::new(0),
             cache_room: AtomicUsize::new(0),
             build_slots: Arc::new(Semaphore::new(
@@ -352,6 +359,9 @@ impl AppState {
                         self.metrics.cache_hits.fetch_add(1, Relaxed);
                         return Ok(d);
                     }
+                    if let Some(e) = self.recent_failure(&seg.hash) {
+                        return Err(e);
+                    }
                     let (tx, rx) = watch::channel(None);
                     b.insert(seg.hash.clone(), rx.clone());
                     self.start_build(video.clone(), r, n, tx);
@@ -363,6 +373,12 @@ impl AppState {
             Ok(done) => done.clone().unwrap_or_else(|| Err("segment build lost".into())),
             Err(_) => Err("segment builder failed".into()),
         }
+    }
+
+    fn recent_failure(&self, hash: &str) -> Option<String> {
+        let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, e) = failed.get(hash)?;
+        (at.elapsed() < BUILD_FAILURE_MEMORY).then(|| e.clone())
     }
 
     fn start_build(
@@ -402,6 +418,9 @@ impl AppState {
                 Err(e) => {
                     state.metrics.segment_build_errors.fetch_add(1, Relaxed);
                     tracing::error!(video = %video.id, "{e}");
+                    let mut failed = state.failed.lock().unwrap_or_else(|e| e.into_inner());
+                    failed.retain(|_, (at, _)| at.elapsed() < BUILD_FAILURE_MEMORY);
+                    failed.insert(guard.hash.clone(), (Instant::now(), e.clone()));
                 }
             }
             drop(guard);
@@ -1172,6 +1191,34 @@ mod tests {
         }
         assert_eq!(state.building_bytes.load(Relaxed), 0);
         assert_eq!(state.cache.stats().capacity, capacity);
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_is_not_repeated_at_once() {
+        let state = state_with(Residency::Lazy, Options::default());
+        // As if the source file had been overwritten: the segment no longer matches its hash.
+        let mut video = state.library().videos["demo"].light();
+        video.renditions[0].segments[1].hash = "0".repeat(16);
+        let video = Arc::new(video);
+        for _ in 0..3 {
+            let e = state.segment(&video, 0, 1).await.unwrap_err();
+            assert!(e.contains("differs from load time"), "{e}");
+        }
+        assert_eq!(state.metrics.cache_misses.load(Relaxed), 1);
+        assert_eq!(state.metrics.segment_build_errors.load(Relaxed), 1);
+        assert!(state.building.lock().unwrap().is_empty());
+
+        // Once the failure is forgotten the build is tried again.
+        let long_ago = Instant::now().checked_sub(BUILD_FAILURE_MEMORY).unwrap();
+        state
+            .failed
+            .lock()
+            .unwrap()
+            .values_mut()
+            .for_each(|f| f.0 = long_ago);
+        state.segment(&video, 0, 1).await.unwrap_err();
+        assert_eq!(state.metrics.segment_build_errors.load(Relaxed), 2);
+        assert_eq!(state.failed.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
