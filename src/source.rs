@@ -1,3 +1,10 @@
+// seseragi
+// source.rs
+//
+// Created by Kimiharu Miyakoshi on 2026/12/03.
+// Copyright © 2026 Chronosystem Co., Ltd.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Reads one rendition MP4: finds `moov` and expands the sample tables. Sample bytes are read
 //! later through [`ReadAt`], from memory or straight from the file.
 

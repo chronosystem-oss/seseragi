@@ -1,5 +1,7 @@
 # seseragi
 
+English | [日本語](README.ja.md)
+
 Adaptive-bitrate HLS (CMAF / fragmented MP4) from MP4 files you have already encoded, held in
 memory. Give seseragi one MP4 per quality level ("rendition") of a video; it cuts them at shared
 keyframes into CMAF segments at startup and serves a master playlist, one media playlist per
@@ -10,7 +12,14 @@ seseragi never encodes or decodes video. It reads the MP4 boxes and sample table
 the same compressed samples into fragments. It does not call or bundle ffmpeg or any codec
 library: you prepare the renditions with whatever tool you like.
 
-Status: early development (milestone 3). Not yet published.
+Status: early development (version 0.1). The configuration and URLs may still change before 1.0.
+seseragi is not on crates.io; build it from source (Rust 1.95 or later):
+
+```sh
+git clone https://github.com/chronosystem-oss/seseragi
+cd seseragi
+cargo build --release              # the binary is target/release/seseragi
+```
 
 ## Goals and non-goals
 
@@ -260,9 +269,12 @@ systemd and Docker set a cgroup limit that `auto` picks up:
 # /etc/systemd/system/seseragi.service
 [Service]
 ExecStart=/usr/local/bin/seseragi /etc/seseragi/config.toml
-MemoryMax=1G            # auto: 700 MB for seseragi
+# auto: seseragi limits itself to 70% of this
+MemoryMax=1G
 ExecReload=/bin/kill -HUP $MAINPID
 ```
+
+No container image is published; with an image you built yourself:
 
 ```sh
 docker run --memory 1g -v /srv/videos:/srv/videos:ro seseragi /srv/videos/config.toml
@@ -352,16 +364,19 @@ cargo build --release                         # system malloc (default)
 cargo build --release --features mimalloc    # or --features jemalloc
 ```
 
-See CONTRIBUTING.md and SECURITY.md.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
 Licensed under either of
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
 
 at your option.
+
+### Contribution
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
 the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any

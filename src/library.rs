@@ -1,3 +1,10 @@
+// seseragi
+// library.rs
+//
+// Created by Kimiharu Miyakoshi on 2026/12/03.
+// Copyright © 2026 Chronosystem Co., Ltd.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Builds videos: parse, validate, cut, write segments and playlists.
 //!
 //! Every segment is built once at load to learn its hash (it is in the URL) and size. With

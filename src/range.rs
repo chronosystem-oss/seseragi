@@ -1,3 +1,10 @@
+// seseragi
+// range.rs
+//
+// Created by Kimiharu Miyakoshi on 2026/12/03.
+// Copyright © 2026 Chronosystem Co., Ltd.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Single byte ranges (RFC 9110 14.2). A multi-range or malformed header is ignored and the
 //! whole body is sent, which the RFC allows.
 

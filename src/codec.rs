@@ -1,3 +1,10 @@
+// seseragi
+// codec.rs
+//
+// Created by Kimiharu Miyakoshi on 2026/12/03.
+// Copyright © 2026 Chronosystem Co., Ltd.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! RFC 6381 `CODECS` strings from the sample entries. Only the boxes are read; no bitstream.
 
 use mp4_atom::{Av1c, Avcc, Codec, Hvcc};
