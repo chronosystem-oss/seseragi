@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use seseragi::config::{AdminListen, Config};
 use seseragi::library::{self, Library, Residency};
 use seseragi::net::LimitedListener;
@@ -185,7 +186,9 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async move {
-        let tcp = tokio::net::TcpListener::bind(config.listen).await?;
+        let tcp = tokio::net::TcpListener::bind(config.listen)
+            .await
+            .with_context(|| format!("cannot listen on {} (listen)", config.listen))?;
         tracing::info!(
             addr = %tcp.local_addr()?,
             videos = state.library().videos.len(),
@@ -210,7 +213,9 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
         };
         let admin = match config.admin_listen {
             AdminListen::At(addr) => {
-                let tcp = tokio::net::TcpListener::bind(addr).await?;
+                let tcp = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .with_context(|| format!("cannot listen on {addr} (admin_listen)"))?;
                 tracing::info!(addr = %tcp.local_addr()?, metrics = config.metrics, "admin listening (/healthz, /metrics)");
                 let listener = LimitedListener::new(tcp, ADMIN_CONNECTIONS, idle);
                 let app = seseragi::server::admin_router(state.clone());
