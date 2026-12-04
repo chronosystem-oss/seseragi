@@ -99,6 +99,7 @@ pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String
             Refresh::Failed(e) => {
                 if old.is_some() {
                     tracing::error!(id = %plan.id, "video not rebuilt, keeping the previous version: {e}");
+                    kept(&old);
                 } else {
                     tracing::error!(id = %plan.id, "video skipped: {e}");
                 }
@@ -347,6 +348,39 @@ mod tests {
         assert_eq!(m.library_builds.load(Relaxed), 4);
         assert!(!state.last_reload_ok.load(Relaxed));
         assert_eq!(state.health().unwrap_err(), ["last reload failed"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A video kept because its replacement failed still holds its segments: with them counted,
+    /// the other video's new build no longer fits and the library turns lazy.
+    #[test]
+    fn a_version_kept_after_a_failed_rebuild_counts_against_the_budget() {
+        let dir = scratch("kept-budget");
+        copy(&dir, "aligned-360-h264.mp4", "a.mp4");
+        copy(&dir, "aligned-180-h264.mp4", "b.mp4");
+        let videos = "[[video]]\nid = \"a\"\nsegment_seconds = 2\nrenditions = [\"a.mp4\"]\n\
+                      [[video]]\nid = \"b\"\nsegment_seconds = 2\nrenditions = [\"b.mp4\"]\n";
+        let config = dir.join("seseragi.toml");
+        std::fs::write(&config, videos).unwrap();
+        let state = start(&config);
+        let a = state.library().videos["a"].held_segment_bytes();
+
+        std::fs::write(dir.join("a.mp4"), b"not an mp4").unwrap();
+        copy(&dir, "aligned-180-hevc.mp4", "b.mp4");
+        let (_, plans) = Config::from_file(&config).unwrap();
+        let b = library::load_video(&plans[1], library::Residency::Prebuilt)
+            .unwrap()
+            .held_segment_bytes();
+        // A media budget (80% of the limit) just short of both, though each fits alone.
+        let budget = (a + b - 1) / 4 * 4;
+        assert!(budget > a.max(b));
+        std::fs::write(&config, format!("memory_limit = {}\n{videos}", budget / 4 * 5)).unwrap();
+
+        let r = reload(&state, &config).unwrap();
+        assert_eq!((r.built, r.failed.len()), (1, 1));
+        let lib = state.library();
+        assert_eq!(lib.videos["a"].held_segment_bytes(), a);
+        assert_eq!(lib.videos["b"].residency, library::Residency::Lazy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
