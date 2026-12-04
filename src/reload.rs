@@ -134,20 +134,21 @@ pub fn reload(state: &AppState, config_path: &Path) -> Result<LoadReport, String
     Ok(report)
 }
 
-/// Samples RSS every 100 ms on a thread until stopped; returns the highest value.
+/// Samples RSS every [`crate::rss::SAMPLE_INTERVAL`] on a thread until stopped; returns the
+/// highest value.
 struct RssSampler {
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::mpsc::Sender<()>,
     thread: std::thread::JoinHandle<Option<u64>>,
 }
 
 impl RssSampler {
     fn start() -> Self {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop.clone();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
             let mut peak = crate::rss::current();
-            while !flag.load(Relaxed) {
-                std::thread::sleep(Duration::from_millis(100));
+            // Ends as soon as `stop` is dropped, without waiting out the interval.
+            while stopped.recv_timeout(crate::rss::SAMPLE_INTERVAL) == Err(Timeout) {
                 peak = peak.max(crate::rss::current());
             }
             peak.max(crate::rss::current())
@@ -156,7 +157,7 @@ impl RssSampler {
     }
 
     fn stop(self) -> Option<u64> {
-        self.stop.store(true, Relaxed);
+        drop(self.stop);
         self.thread.join().ok().flatten()
     }
 }
