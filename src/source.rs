@@ -201,6 +201,10 @@ impl MediaData {
     }
 }
 
+/// More top-level boxes than this is not a file to serve: a progressive MP4 has a handful, and
+/// each box costs a read (a large file tiled with 8-byte boxes would cost millions).
+const MAX_TOP_LEVEL_BOXES: usize = 16_384;
+
 /// Every top-level box, in file order.
 fn top_level_boxes(r: &dyn ReadAt) -> Result<Vec<TopBox>, LoadError> {
     let len = r.len();
@@ -230,6 +234,11 @@ fn top_level_boxes(r: &dyn ReadAt) -> Result<Vec<TopBox>, LoadError> {
         };
         if size < header || size > rest {
             return err(format!("box '{kind}' at byte {pos} has invalid size {size}"));
+        }
+        if boxes.len() == MAX_TOP_LEVEL_BOXES {
+            return err(format!(
+                "more than {MAX_TOP_LEVEL_BOXES} top-level boxes (is this a fragmented MP4?)"
+            ));
         }
         boxes.push(TopBox {
             kind,
@@ -630,6 +639,16 @@ fn build_track(trak: &Trak, media: &MediaData, video_shift: Option<u64>) -> Resu
 mod tests {
     use super::*;
     use crate::test_util::{craft, fixture};
+
+    #[test]
+    fn too_many_top_level_boxes_are_rejected() {
+        let tiled = |n: usize| Bytes::from(b"\0\0\0\x08free".repeat(n));
+        let e = parse(tiled(MAX_TOP_LEVEL_BOXES + 1)).unwrap_err();
+        assert!(e.0.contains("top-level boxes"), "{e}");
+        // At the cap the file is read through (and has no 'moov').
+        let e = parse(tiled(MAX_TOP_LEVEL_BOXES)).unwrap_err();
+        assert!(e.0.contains("no 'moov' box"), "{e}");
+    }
 
     #[test]
     fn parses_h264_with_bframes() {
