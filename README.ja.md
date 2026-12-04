@@ -308,7 +308,8 @@ docker run --memory 1g -v /srv/videos:/srv/videos:ro seseragi /srv/videos/config
 - ファイルの差し替えは 上書きではなく 書き終えたファイルをリネーム (`mv`) で置き換えてください。
   古いファイルは開いたままのディスクリプターから読み続けられます
 - `memory_limit` はリロードで読み直します。`listen`・`admin_listen`・接続数の上限・タイムアウト・
-  `client_hints`・`metrics`・`keep_replaced_seconds` の変更には再起動が必要です
+  `watch`・`watch_interval_seconds`・`client_hints`・`metrics`・`keep_replaced_seconds` の変更には
+  再起動が必要です。リロードの時にこれらが変わっていれば その名前を警告としてログに出します
 
 ## ヘルスチェックとメトリクス
 

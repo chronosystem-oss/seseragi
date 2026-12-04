@@ -53,6 +53,8 @@ pub struct Options {
     /// How long a replaced version stays reachable by its hashed URLs, for players that loaded
     /// its playlist before the replacement.
     pub keep_replaced: Duration,
+    /// The restart-only settings as read at startup, to warn when a reload finds them changed.
+    pub startup: Option<crate::config::RestartOnly>,
 }
 
 impl Default for Options {
@@ -67,6 +69,7 @@ impl Default for Options {
             memory_env: None,
             memory_cli: None,
             keep_replaced: Duration::from_secs(600),
+            startup: None,
         }
     }
 }

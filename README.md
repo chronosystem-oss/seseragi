@@ -300,7 +300,8 @@ so a file being copied is not read half-written), rebuilds the library in the ba
 - Replace files by renaming a finished file into place (`mv`), not by writing over them: the old
   file stays readable through the open descriptor
 - `memory_limit` is re-read on reload; `listen`, `admin_listen`, connection limits, timeouts,
-  `client_hints`, `metrics` and `keep_replaced_seconds` need a restart
+  `watch`, `watch_interval_seconds`, `client_hints`, `metrics` and `keep_replaced_seconds` need a
+  restart. A reload that finds one of them changed logs a warning naming it
 
 ## Health and metrics
 

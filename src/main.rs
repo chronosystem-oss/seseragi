@@ -168,6 +168,7 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
             memory_env,
             memory_cli,
             keep_replaced: Duration::from_secs_f64(config.keep_replaced_seconds),
+            startup: Some(config.restart_only()),
         },
     );
     state.metrics.library_built(started.elapsed());
