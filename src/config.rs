@@ -50,6 +50,9 @@ pub struct Config {
     /// keep-alive connection stays open).
     #[serde(default = "default_header_timeout")]
     pub header_timeout_seconds: f64,
+    /// After SIGTERM or Ctrl-C, connections still open after this time are dropped.
+    #[serde(default = "default_shutdown_timeout")]
+    pub shutdown_timeout_seconds: f64,
     /// How long replaced media stays reachable by its old URLs after a reload.
     #[serde(default = "default_keep_replaced")]
     pub keep_replaced_seconds: f64,
@@ -181,6 +184,10 @@ fn default_header_timeout() -> f64 {
     10.0
 }
 
+fn default_shutdown_timeout() -> f64 {
+    30.0
+}
+
 fn default_keep_replaced() -> f64 {
     600.0
 }
@@ -239,6 +246,11 @@ impl Config {
             self.header_timeout_seconds,
             "header_timeout_seconds",
             0.1..=3600.0,
+        )?;
+        secs(
+            self.shutdown_timeout_seconds,
+            "shutdown_timeout_seconds",
+            0.0..=3600.0,
         )?;
         secs(
             self.keep_replaced_seconds,
@@ -380,6 +392,7 @@ mod tests {
         assert!(plan("unknown = 1").is_err());
         assert!(plan("max_connections = 0").is_err());
         assert!(plan("request_timeout_seconds = 0").is_err());
+        assert!(plan("shutdown_timeout_seconds = -1").is_err());
         assert!(plan("memory_limit = \"12 parsecs\"").is_err());
     }
 

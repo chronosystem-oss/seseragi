@@ -197,6 +197,7 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
         }
         let idle = Duration::from_secs_f64(config.idle_timeout_seconds);
         let header_timeout = Duration::from_secs_f64(config.header_timeout_seconds);
+        let shutdown_timeout = Duration::from_secs_f64(config.shutdown_timeout_seconds);
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
             let _ = rx.wait_for(|s| *s).await;
@@ -211,6 +212,7 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
                     listener,
                     app,
                     header_timeout,
+                    shutdown_timeout,
                     until_stopped(stopped.clone()),
                 )))
             }
@@ -222,7 +224,14 @@ fn run(path: &std::path::Path, check: bool, memory_cli: Option<String>) -> anyho
             shutdown().await;
             let _ = stop.send(true);
         });
-        seseragi::net::serve(listener, app, header_timeout, until_stopped(stopped)).await;
+        seseragi::net::serve(
+            listener,
+            app,
+            header_timeout,
+            shutdown_timeout,
+            until_stopped(stopped),
+        )
+        .await;
         if let Some(admin) = admin {
             let _ = admin.await;
         }

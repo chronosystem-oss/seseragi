@@ -339,6 +339,7 @@ or the resident set has been above 95% of the effective limit for three checks i
 | `header_timeout_seconds` | 10 | A request header must arrive in full within this time, however slowly it trickles in; an unused keep-alive connection is closed after it too |
 | `max_concurrent_requests` | 256 | Media requests handled at once, all URLs together; more wait |
 | `request_timeout_seconds` | 30 | A request not answered in time, waiting for a slot included, gets 503 |
+| `shutdown_timeout_seconds` | 30 | On SIGTERM or Ctrl-C, open requests get this long to finish; connections still open are then dropped and their number logged |
 
 seseragi speaks HTTP/1.1 (plain); TLS and HTTP/2 to clients belong to the reverse proxy. A proxy
 that keeps upstream connections open should close them before `header_timeout_seconds` (nginx:

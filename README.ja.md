@@ -348,6 +348,7 @@ curl http://127.0.0.1:4141/metrics
 | `header_timeout_seconds` | 10 | リクエストヘッダーは どれだけ少しずつ届いても この時間内に全部届く必要がある。使われていない keep-alive の接続もこの時間で閉じる |
 | `max_concurrent_requests` | 256 | 同時に処理するメディアのリクエスト数 (全 URL の合計)。超えた分は待つ |
 | `request_timeout_seconds` | 30 | 空きを待つ時間も含め この時間内に応答できなかったリクエストは 503 になる |
+| `shutdown_timeout_seconds` | 30 | SIGTERM か Ctrl-C を受けた後 処理中のリクエストが終わるのをこの時間まで待つ。まだ開いている接続は切り その数をログに出す |
 
 seseragi が話すのは平文の HTTP/1.1 です。クライアントとの TLS と HTTP/2 はリバースプロキシの
 役目です。上流への接続を開いたままにするプロキシは `header_timeout_seconds` より前に閉じるように
