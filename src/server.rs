@@ -374,17 +374,18 @@ impl AppState {
     ) {
         self.metrics.cache_misses.fetch_add(1, Relaxed);
         let len = video.renditions[r].segments[n].len;
-        self.building_bytes.fetch_add(len, Relaxed);
-        self.fit_cache();
         // Removes the map entry and the byte count however the task ends.
         let mut guard = BuildGuard {
             state: self.clone(),
             hash: video.renditions[r].segments[n].hash.clone(),
-            len,
+            len: 0,
         };
         tokio::spawn(async move {
             let state = guard.state.clone();
             let slot = state.build_slots.clone().acquire_owned().await;
+            // Counted only now: builds waiting for a slot hold no bytes yet, and must not
+            // shrink the cache.
+            guard.hold_bytes(len);
             let v = video.clone();
             let built = tokio::task::spawn_blocking(move || {
                 let _slot = slot;
@@ -416,6 +417,12 @@ struct BuildGuard {
 }
 
 impl BuildGuard {
+    fn hold_bytes(&mut self, len: usize) {
+        self.state.building_bytes.fetch_add(len, Relaxed);
+        self.len = len;
+        self.state.fit_cache();
+    }
+
     fn release_bytes(&mut self) {
         self.state.building_bytes.fetch_sub(self.len, Relaxed);
         self.len = 0;
@@ -1130,6 +1137,41 @@ mod tests {
             assert_eq!((s, b), (StatusCode::OK, data.clone()));
         }
         assert_eq!(state.metrics.cache_misses.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn builds_waiting_for_a_slot_do_not_shrink_the_cache() {
+        let state = state_with(
+            Residency::Lazy,
+            Options {
+                memory: Resolved {
+                    bytes: Some(u64::MAX / 2),
+                    source: "config",
+                },
+                ..Options::default()
+            },
+        );
+        let capacity = state.cache.stats().capacity;
+        let video = state.library().videos["demo"].clone();
+        // Every build slot is busy.
+        let slots = state.build_slots.available_permits() as u32;
+        let busy = state.build_slots.clone().acquire_many_owned(slots).await.unwrap();
+        let waiters: Vec<_> = (0..3)
+            .map(|n| {
+                let (s, v) = (state.clone(), video.clone());
+                tokio::spawn(async move { s.segment(&v, 0, n).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.building.lock().unwrap().len(), 3);
+        assert_eq!(state.building_bytes.load(Relaxed), 0);
+        assert_eq!(state.cache.stats().capacity, capacity);
+        drop(busy);
+        for w in waiters {
+            w.await.unwrap().unwrap();
+        }
+        assert_eq!(state.building_bytes.load(Relaxed), 0);
+        assert_eq!(state.cache.stats().capacity, capacity);
     }
 
     #[tokio::test]
