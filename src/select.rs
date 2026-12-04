@@ -5,7 +5,7 @@
 // Copyright © 2026 Chronosystem Co., Ltd.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Narrows the master playlist to the renditions that suit the device (milestone 2).
+//! Narrows the master playlist to the renditions that suit the device.
 //!
 //! The player still adapts to the connection segment by segment; this only removes renditions
 //! the device cannot use or asked not to get. Rules work on sizes, so every codec of a kept size
