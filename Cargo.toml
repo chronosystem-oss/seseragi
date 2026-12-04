@@ -2,10 +2,11 @@
 name = "seseragi"
 version = "0.1.0"
 edition = "2024"
+authors = ["Chronosystem Co., Ltd."]
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "Adaptive HLS (CMAF) from pre-encoded MP4 renditions held in memory; no transcoding"
-repository = ""   # set at publication
+repository = "https://github.com/chronosystem-oss/seseragi"
 readme = "README.md"
 keywords = ["hls", "cmaf", "fmp4", "video", "streaming"]
 categories = ["multimedia::video", "web-programming::http-server"]
