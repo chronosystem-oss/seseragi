@@ -68,6 +68,11 @@ fn main() -> ExitCode {
                 println!("seseragi {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
+            // An unknown option is not a config path.
+            Some(a) if a.starts_with('-') => {
+                eprintln!("unknown option {a}\n{USAGE}");
+                return ExitCode::from(2);
+            }
             _ if config.is_none() => config = Some(PathBuf::from(arg)),
             _ => {
                 eprintln!("{USAGE}");
