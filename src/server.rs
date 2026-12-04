@@ -1,3 +1,10 @@
+// seseragi
+// server.rs
+//
+// Created by Kimiharu Miyakoshi on 2026/12/03.
+// Copyright © 2026 Chronosystem Co., Ltd.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! HTTP routes. URL parts are only compared with names already in memory; nothing reaches the
 //! filesystem from here.
 

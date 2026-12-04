@@ -1,3 +1,10 @@
+// seseragi
+// config.rs
+//
+// Created by Kimiharu Miyakoshi on 2026/12/03.
+// Copyright © 2026 Chronosystem Co., Ltd.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! TOML configuration. Every name that can appear in a URL is checked here.
 
 use std::collections::HashSet;

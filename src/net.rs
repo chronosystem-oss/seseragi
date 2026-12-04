@@ -1,3 +1,10 @@
+// seseragi
+// net.rs
+//
+// Created by Kimiharu Miyakoshi on 2026/12/03.
+// Copyright © 2026 Chronosystem Co., Ltd.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A TCP listener with a cap on open connections and an idle timeout per connection, and the
 //! HTTP/1.1 server loop over it.
 //!

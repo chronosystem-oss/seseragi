@@ -1,3 +1,10 @@
+// seseragi
+// pressure.rs
+//
+// Created by Kimiharu Miyakoshi on 2026/12/03.
+// Copyright © 2026 Chronosystem Co., Ltd.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Memory pressure on Linux (cgroup v2): `memory.pressure` (PSI) and the `high` counter in
 //! `memory.events`. Under pressure the effective limit drops in steps of 10% (down to half);
 //! once calm it recovers by 5% per minute. Kernels without PSI (`psi=0`) still have

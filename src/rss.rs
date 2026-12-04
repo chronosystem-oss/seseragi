@@ -1,3 +1,10 @@
+// seseragi
+// rss.rs
+//
+// Created by Kimiharu Miyakoshi on 2026/12/03.
+// Copyright © 2026 Chronosystem Co., Ltd.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Resident set size of this process, without unsafe code: `/proc/self/status` on Linux,
 //! `ps` elsewhere (macOS). `None` where neither works.
 
