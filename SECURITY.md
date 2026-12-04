@@ -13,8 +13,9 @@ seseragi is pre-release. Until 1.0, only the latest release receives security fi
 
 Please do not open a public issue for security problems.
 
-TODO (maintainers): add the private reporting channel before publication, for example GitHub
-private vulnerability reporting for this repository and/or a security contact address.
+Report it through GitHub private vulnerability reporting instead: on the
+[repository](https://github.com/chronosystem-oss/seseragi), open the Security tab and choose
+"Report a vulnerability". The report is visible only to you and the maintainers.
 
 Include what you can of: the affected version or commit, the configuration involved, a sample
 file or request that reproduces the problem, and the impact you expect. We aim to acknowledge

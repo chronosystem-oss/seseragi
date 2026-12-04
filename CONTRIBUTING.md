@@ -6,7 +6,7 @@ nothing else. Changes are kept focused and tested.
 ## Before you start
 
 - Open an issue to discuss anything larger than a bug fix
-- Security problems: see SECURITY.md, not the issue tracker
+- Security problems: follow SECURITY.md; do not use the issue tracker
 - seseragi must never encode, decode or call an external encoder. Proposals that add codec
   libraries or ffmpeg bindings will not be accepted
 
@@ -51,5 +51,9 @@ and libsvtav1; used only to create test media). Keep the fixtures small (under 2
 
 ## License
 
-By contributing you agree that your contributions are licensed under MIT OR Apache-2.0, as
-described in README.md.
+seseragi is licensed under either of the Apache License, Version 2.0 (LICENSE-APACHE) or the MIT
+license (LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.
