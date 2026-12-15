@@ -1,0 +1,15 @@
+# Local gate (lefthook). Install once: `lefthook install`. GitHub Actions are not used.
+pre-commit:
+  parallel: false
+  commands:
+    fmt:
+      glob: "*.rs"
+      run: cargo fmt --all --check
+    clippy:
+      glob: "{*.rs,Cargo.toml,Cargo.lock}"
+      run: cargo clippy --locked --all-targets -- -D warnings
+
+pre-push:
+  commands:
+    check:
+      run: scripts/check.sh

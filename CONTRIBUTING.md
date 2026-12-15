@@ -14,12 +14,16 @@ nothing else. Changes are kept focused and tested.
 
 Requirements: Rust 1.100 or later (stable). No C libraries.
 
+The gate runs locally (`lefthook install` once): pre-commit runs `cargo fmt --check` and clippy,
+pre-push runs `scripts/check.sh` (fmt, clippy with and without `jemalloc`, test, deny).
+
 ```sh
 cargo build
 cargo test                                   # unit tests, using tests/fixtures
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo deny check                             # licences, advisories, bans (deny.toml)
+scripts/check.sh                             # all of the above, as pre-push runs it
 cargo +nightly fuzz run load_mp4             # optional: fuzz the MP4 loading path
 ```
 
