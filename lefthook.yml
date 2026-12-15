@@ -2,6 +2,8 @@
 pre-commit:
   parallel: false
   commands:
+    signature:
+      run: python3 scripts/check_source_signatures.py --staged --product seseragi --license 'MIT OR Apache-2.0'
     fmt:
       glob: "*.rs"
       run: cargo fmt --all --check

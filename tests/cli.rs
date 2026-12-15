@@ -1,9 +1,11 @@
-// seseragi
-// cli.rs
-//
-// Created by Kimiharu Miyakoshi on 2026/12/04.
-// Copyright © 2026 Chronosystem Co., Ltd.
-// SPDX-License-Identifier: MIT OR Apache-2.0
+/*
+ * seseragi
+ * cli.rs
+ *
+ * Created by Kimiharu Miyakoshi on 2026/12/04.
+ * Copyright © 2003-2026 Chronosystem Co., Ltd.
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
 
 //! The binary's command line and startup errors.
 
