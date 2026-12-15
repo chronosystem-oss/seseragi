@@ -1,9 +1,11 @@
-// seseragi
-// select.rs
-//
-// Created by Kimiharu Miyakoshi on 2026/12/03.
-// Copyright © 2026 Chronosystem Co., Ltd.
-// SPDX-License-Identifier: MIT OR Apache-2.0
+/*
+ * seseragi
+ * select.rs
+ *
+ * Created by Kimiharu Miyakoshi on 2026/12/03.
+ * Copyright © 2003-2026 Chronosystem Co., Ltd.
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
 
 //! Narrows the master playlist to the renditions that suit the device.
 //!

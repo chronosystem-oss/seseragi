@@ -15,7 +15,7 @@ nothing else. Changes are kept focused and tested.
 Requirements: Rust 1.100 or later (stable). No C libraries.
 
 The gate runs locally (`lefthook install` once): pre-commit runs `cargo fmt --check` and clippy,
-pre-push runs `scripts/check.sh` (fmt, clippy with and without `jemalloc`, test, deny).
+pre-push runs `scripts/check.sh` (signature headers, fmt, clippy with and without `jemalloc`, test, deny).
 
 ```sh
 cargo build

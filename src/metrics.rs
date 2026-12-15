@@ -1,9 +1,11 @@
-// seseragi
-// metrics.rs
-//
-// Created by Kimiharu Miyakoshi on 2026/12/03.
-// Copyright © 2026 Chronosystem Co., Ltd.
-// SPDX-License-Identifier: MIT OR Apache-2.0
+/*
+ * seseragi
+ * metrics.rs
+ *
+ * Created by Kimiharu Miyakoshi on 2026/12/03.
+ * Copyright © 2003-2026 Chronosystem Co., Ltd.
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
 
 //! Counters and gauges in the Prometheus text exposition format (version 0.0.4), written by hand.
 

@@ -1,9 +1,11 @@
-// seseragi
-// reload.rs
-//
-// Created by Kimiharu Miyakoshi on 2026/12/03.
-// Copyright © 2026 Chronosystem Co., Ltd.
-// SPDX-License-Identifier: MIT OR Apache-2.0
+/*
+ * seseragi
+ * reload.rs
+ *
+ * Created by Kimiharu Miyakoshi on 2026/12/03.
+ * Copyright © 2003-2026 Chronosystem Co., Ltd.
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
 
 //! Rebuilds the library on SIGHUP or when watched files change, then swaps it in whole.
 //!

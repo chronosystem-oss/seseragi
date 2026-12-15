@@ -1,10 +1,12 @@
 #!/bin/sh
+#
 # seseragi
 # check.sh
 #
 # Created by Kimiharu Miyakoshi on 2026/12/15.
-# Copyright © 2026 Chronosystem Co., Ltd.
+# Copyright © 2003-2026 Chronosystem Co., Ltd.
 # SPDX-License-Identifier: MIT OR Apache-2.0
+#
 
 # The full local gate, run before push (lefthook pre-push).
 set -eu
@@ -12,6 +14,9 @@ set -eu
 cd "$(dirname "$0")/.."
 
 step() { printf '\n== %s\n' "$*"; }
+
+step "signature headers"
+python3 scripts/check_source_signatures.py --all --product seseragi --license 'MIT OR Apache-2.0'
 
 step "cargo fmt --check"
 cargo fmt --all --check

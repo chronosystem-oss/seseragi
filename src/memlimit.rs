@@ -1,9 +1,11 @@
-// seseragi
-// memlimit.rs
-//
-// Created by Kimiharu Miyakoshi on 2026/12/03.
-// Copyright © 2026 Chronosystem Co., Ltd.
-// SPDX-License-Identifier: MIT OR Apache-2.0
+/*
+ * seseragi
+ * memlimit.rs
+ *
+ * Created by Kimiharu Miyakoshi on 2026/12/03.
+ * Copyright © 2003-2026 Chronosystem Co., Ltd.
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
 
 //! Where the memory limit comes from: config < `SESERAGI_MEMORY_LIMIT` < `--memory-limit`, each
 //! a size, `auto` (the default) or `off`. `auto` takes 70% of the cgroup limit, or 25% of

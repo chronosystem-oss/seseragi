@@ -1,10 +1,12 @@
 #!/bin/sh
+#
 # seseragi
 # make-fixtures.sh
 #
 # Created by Kimiharu Miyakoshi on 2026/12/03.
-# Copyright © 2026 Chronosystem Co., Ltd.
+# Copyright © 2003-2026 Chronosystem Co., Ltd.
 # SPDX-License-Identifier: MIT OR Apache-2.0
+#
 
 # Generates the small synthetic test videos in tests/fixtures.
 # ffmpeg is only a development tool here; seseragi itself never calls it.
