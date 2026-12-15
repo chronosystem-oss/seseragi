@@ -13,7 +13,7 @@ the same compressed samples into fragments. It does not call or bundle ffmpeg or
 library: you prepare the renditions with whatever tool you like.
 
 Status: early development (version 0.1). The configuration and URLs may still change before 1.0.
-seseragi is not on crates.io; build it from source (Rust 1.95 or later):
+seseragi is not on crates.io; build it from source (Rust 1.100 or later):
 
 ```sh
 git clone https://github.com/chronosystem-oss/seseragi

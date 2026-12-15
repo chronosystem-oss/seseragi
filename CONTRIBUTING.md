@@ -12,7 +12,7 @@ nothing else. Changes are kept focused and tested.
 
 ## Development
 
-Requirements: Rust 1.95 or later (stable). No C libraries.
+Requirements: Rust 1.100 or later (stable). No C libraries.
 
 ```sh
 cargo build
