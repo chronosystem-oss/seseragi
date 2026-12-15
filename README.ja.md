@@ -13,7 +13,7 @@ seseragi は動画のエンコードもデコードもしません。MP4 の box
 同梱することもありません。レンディションは好きなツールで用意してください。
 
 状態: 開発の初期段階 (バージョン 0.1) です。設定と URL は 1.0 までに変わる可能性があります。
-crates.io には公開していないので ソースからビルドしてください (Rust 1.95 以降)。
+crates.io には公開していないので ソースからビルドしてください (Rust 1.100 以降)。
 
 ```sh
 git clone https://github.com/chronosystem-oss/seseragi

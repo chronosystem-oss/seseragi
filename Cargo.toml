@@ -3,7 +3,7 @@ name = "seseragi"
 version = "0.1.0"
 edition = "2024"
 authors = ["Chronosystem Co., Ltd."]
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 description = "Adaptive HLS (CMAF) from pre-encoded MP4 renditions held in memory; no transcoding"
 repository = "https://github.com/chronosystem-oss/seseragi"
@@ -28,24 +28,24 @@ jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
 mimalloc = { version = "0.1", optional = true, default-features = false }
-tikv-jemallocator = { version = "0.6", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 anyhow = "1.0.105"
 arc-swap = "1.9.5"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 bytes = "1.12.2"
 http-body = "1"
-hyper = { version = "1.9", features = ["http1", "server"] }
-hyper-util = { version = "0.1.21", features = ["http1", "server", "server-graceful", "service", "tokio"] }
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["http1", "server", "server-graceful", "service", "tokio"] }
 m3u8-rs = "6.0.1"
 mp4-atom = "0.17.1"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 toml = "1.2.3"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-tokio = { version = "1.54.1", features = ["rt", "macros", "io-util"] }
+tokio = { version = "1.54.2", features = ["rt", "macros", "io-util"] }
