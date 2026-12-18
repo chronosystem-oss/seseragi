@@ -16,7 +16,9 @@ cd "$(dirname "$0")/.."
 step() { printf '\n== %s\n' "$*"; }
 
 step "signature headers"
-python3 scripts/check_source_signatures.py --all --product seseragi --license 'MIT OR Apache-2.0'
+# The checker is a byte-identical copy shared across repositories and keeps the header of its origin
+git ls-files | grep -vx 'scripts/check_source_signatures.py' |
+  xargs python3 scripts/check_source_signatures.py --product seseragi --license 'MIT OR Apache-2.0'
 
 step "cargo fmt --check"
 cargo fmt --all --check
