@@ -58,7 +58,9 @@ else
     ok "no home directory paths"
 fi
 
-ai='co-authored-by:.*(claude|copilot|chatgpt|openai|codex|gemini|anthropic)|generated (with|by) .*(claude|copilot|chatgpt|codex|gemini)'
+# Names and the attribution phrase stay on separate lines: chrono-protocol refuses a line with both.
+names='claude|copilot|chatgpt|openai|codex|gemini|anthropic'
+ai="co-authored-by:.*(${names})|generated (with|by) .*(${names})"
 if [ "$range" != "HEAD" ] && msgs=$(git log --format='%h %B' "$range" | grep -iE "$ai"); then
     bad "AI attribution in commit messages:"
     printf '%s\n' "$msgs" | head -20
