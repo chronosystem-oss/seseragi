@@ -20,6 +20,9 @@ step "signature headers"
 git ls-files | grep -vx 'scripts/check_source_signatures.py' |
   xargs python3 scripts/check_source_signatures.py --product seseragi --license 'MIT OR Apache-2.0'
 
+step "publish check (secrets, private paths and words, AI attribution)"
+scripts/check_publish.sh
+
 step "cargo fmt --check"
 cargo fmt --all --check
 
